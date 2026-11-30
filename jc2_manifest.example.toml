@@ -1,0 +1,25 @@
+# ReXGlue manifest template for Just Cause 2 (Xbox 360)
+# Copy to jc2_manifest.toml and generate code into ./generated/
+
+[project]
+name = "jc2"
+sdk_version = "0.10.0"
+game_root = "dump360"
+
+[entrypoint]
+file_path = "dump360/default.xex"
+out_directory_path = "generated/default"
+includes = []
+
+# Function boundary hints missed by initial static CFG discovery
+[entrypoint.functions."0x82CBAA48"]
+[entrypoint.functions."0x82AFEAC4"]
+[entrypoint.functions."0x82B06BD8"]
+[entrypoint.functions."0x828DC778"]
+[entrypoint.functions."0x82B06CF0"]
+
+[[modules]]
+guest_path = "pathengine.dll"
+file_path = "dump360/PathEngine.dll"
+out_directory_path = "generated/pathengine"
+includes = []
