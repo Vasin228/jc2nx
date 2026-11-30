@@ -134,7 +134,7 @@ int main(int argc, char* argv[]) {
     setvbuf(stderr, nullptr, _IONBF, 0);
   }
 
-  std::printf("=== Just Cause 2 Switch Stage 2B GPU Bringup (p006b-fence-fix) ===\n");
+  std::printf("=== Just Cause 2 Switch Stage 2B GPU Bringup (p007-newgame-hud) ===\n");
   std::fflush(stdout);
 
   static char default_arg0[] = "jc2";

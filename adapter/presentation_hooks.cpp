@@ -21,6 +21,7 @@ extern std::atomic<uint32_t> g_telemetry_frame_draws;
 
 #include <rex/logging.h>
 #include <rex/ppc.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -160,6 +161,41 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     });
 
     registry.Memory().RunCallbacks();
+
+    {
+      const uint64_t now = timeshift::telemetry::NowTicks();
+      static uint64_t s_last_tick = 0;
+      static uint64_t s_win_start = 0;
+      static uint32_t s_win_frames = 0;
+      static double s_win_sum_ms = 0.0;
+      static double s_win_max_ms = 0.0;
+      if (s_last_tick == 0) {
+        s_last_tick = now;
+        s_win_start = now;
+      } else {
+        const double dt_ms = std::clamp(timeshift::telemetry::TicksToMs(now - s_last_tick), 0.1, 2000.0);
+        s_last_tick = now;
+        ++s_win_frames;
+        s_win_sum_ms += dt_ms;
+        s_win_max_ms = std::max(s_win_max_ms, dt_ms);
+        const double win_ms = timeshift::telemetry::TicksToMs(now - s_win_start);
+        if (win_ms >= 250.0 && s_win_frames > 0) {
+          const double avg_ms = s_win_sum_ms / double(s_win_frames);
+          const double fps = 1000.0 / avg_ms;
+          const double min_fps = 1000.0 / std::max(s_win_max_ms, 0.1);
+          timeshift::telemetry::g_hud_fps_x10.store(
+              static_cast<uint32_t>(fps * 10.0 + 0.5), std::memory_order_relaxed);
+          timeshift::telemetry::g_hud_min_fps_x10.store(
+              static_cast<uint32_t>(min_fps * 10.0 + 0.5), std::memory_order_relaxed);
+          timeshift::telemetry::g_hud_frame_ms_x10.store(
+              static_cast<uint32_t>(avg_ms * 10.0 + 0.5), std::memory_order_relaxed);
+          s_win_start = now;
+          s_win_frames = 0;
+          s_win_sum_ms = 0.0;
+          s_win_max_ms = 0.0;
+        }
+      }
+    }
 
     const uint64_t call_idx = g_swap_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (call_idx == 1 || (call_idx % 60) == 0) {

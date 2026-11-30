@@ -277,7 +277,12 @@ uint32_t GuestScreenWidth() { return 1280; }
 
 namespace renut::frame_stats {
 void OnGameFrame() {}
-void OnGpuFrame(double) {}
+void OnGpuFrame(double ms) {
+  if (ms >= 0.0 && ms < 10000.0) {
+    timeshift::telemetry::g_hud_gpu_ms_x10.store(
+        static_cast<uint32_t>(ms * 10.0 + 0.5), std::memory_order_relaxed);
+  }
+}
 void OnRenderThreadFrame(double) {}
 void OnGameThreadWait(double) {}
 }  // namespace renut::frame_stats

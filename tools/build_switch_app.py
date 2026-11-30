@@ -30,7 +30,7 @@ DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
 APP_NACP = BUILD_APP / 'jc2.nacp'
 NRO_TITLE = 'Just Cause 2'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p006b-fence-fix')[:15]
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p007-newgame-hud')[:15]
 GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O1')
 MAX_WORKERS = int(os.environ.get('JC2_JOBS', '4'))
 
@@ -241,9 +241,13 @@ def collect_compile_jobs(smoke_only: bool, app_src: Path):
 
     for src in sorted(gen_def.glob('jc2_recomp.*.cpp'), key=lambda p: int(p.stem.split('.')[-1])):
         jobs.append((src, BUILD_OBJ / 'default' / f'{src.stem}.o', [GUEST_OPT, *def_inc]))
+    if (gen_def / 'jc2_vtable_supplement.cpp').exists():
+        jobs.append((gen_def / 'jc2_vtable_supplement.cpp', BUILD_OBJ / 'default/jc2_vtable_supplement.o', [GUEST_OPT, *def_inc]))
 
     for src in sorted(gen_pe.glob('jc2_recomp.*.cpp'), key=lambda p: int(p.stem.split('.')[-1])):
         jobs.append((src, BUILD_OBJ / 'pathengine' / f'{src.stem}.o', [GUEST_OPT, *pe_inc]))
+    if (gen_pe / 'jc2_vtable_supplement.cpp').exists():
+        jobs.append((gen_pe / 'jc2_vtable_supplement.cpp', BUILD_OBJ / 'pathengine/jc2_vtable_supplement.o', [GUEST_OPT, *pe_inc]))
 
     return jobs
 

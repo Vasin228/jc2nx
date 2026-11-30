@@ -9,6 +9,7 @@
 | Part 2B | Stage 2B `deko3d` + Command Buffers (`p004-cmdbuf-fix`) | Verified on Hardware | `29` strong JC2 hooks (`0` foreign), `jc2.nro` `108,492,997` B, `799` DKSH + `807` GLSL loaded, `NativeSwap` #60+ active, 0 exceptions |
 | Part 2B | Physical Memory Double-Offset Fix (`p005-phys-fix`) | Verified on Hardware | `jc2.nro` `90,577,093` B (`-17.9` MB), `15/15` sampled PS + `2/2` VS `hit=true` (`0` cache misses, `0` CS zero-init), `RenderThread frame #1` (`draws=3`, black frame / stalled swap), 60s uptime, 0 exceptions |
 | Part 2B | Title Screen & Live Menu (`p006b-fence-fix`) | Verified on Hardware | `jc2.nro` `90,589,381` B, `NativeSwap` #2,220+ (`~30` FPS), `2,000+` cmdbufs, `15/15` PS + `9/9` VS `hit=true`, crisp Title Screen + Difficulty Menu navigable via gamepad (`START` + `A`), 0 exceptions |
+| Part 3 | VTable Supplement, FPS HUD & New Game (`p007-newgame-hud`) | Verified on Hardware | `jc2.nro` `90,601,669` B, `+101` leaf funcs (`72,705` default + `2,987` pathengine), live `FPS 30.0 / GPU 4.2MS` HUD, New Game loading screens (`#3,840` swaps, `31,000+` cmdbufs, `0x828B9B80` fixed; next missing `0x82467CE8`) |
 
 ---
 
@@ -93,5 +94,22 @@
   - **Live Hardware Run (`43,340` B / `500` lines, 70s+)**:
     - Rendered full **Just Cause 2 Title Screen** (`PRESS START`) and responded to `PLUS` + `A` input by transitioning cleanly into the **Main Menu / Difficulty Select** UI (`NOVICE`..`PROFI`) with crisp artwork, sky, fire/explosion particles, logos, and localized Russian subtitles.
     - `NativeSwap entry #2220` (`swap_count=2220, retired=2219, in_flight=1`), `RenderThread frame #60` (`has_tex=true, draws=103`), `2,000+` command buffers (`oom=false`), `15/15` sampled PS + `9/9` VS `hit=true` (`0` cache misses), `6,656` `audout` buffers (`dropped=0`), `0` exceptions, `0` fence stalls.
-- **Next (Stage 3 — New Game / In-Game 3D World & Audio Verification)**:
-  - Launch a New Game past the Difficulty screen into opening cutscene / Panau 3D world gameplay, verify terrain/character/HUD rendering and any remaining graphical or audio (`nonzero_values=0` XMA) issues.
+---
+
+## Part 3 — Stage 3: VTable Supplement, Live FPS HUD & New Game Bringup (`p007-newgame-hud`, 2026-11-30)
+
+- **New Game Hang Root Cause (`p006b` -> `p007`)**:
+  - `jc2_newgame_hang.log` (`35,043` B, `412` lines) isolated `[error] [core] TSDBG missing guest function called: 0x828B9B80` (`NativeSwap` #900) when starting a New Game.
+  - XEX2 PE scan (`53,522` `.pdata` entries, `0` missing) found `101` un-generated leaf `.rdata` vtable functions outside `.pdata` (`93` in `default.xex` including `0x828B9B80`, `8` in `PathEngine.dll`).
+- **Fixes (`p007-newgame-hud`)**:
+  - `tools/gen_vtable_supplement.py`: Added generator that discovers `.rdata` leaf code pointers via XEX2 decryptor + `rexgluerd` codegen and emits ignored `generated/{default,pathengine}/jc2_vtable_supplement.cpp` registration units (`Jc2RegisterDefaultVtableSupplement` / `Jc2RegisterPathEngineVtableSupplement`).
+  - `src/jc2_app.cpp` & `tools/build_switch_app.py`: Registered all `93 + 8` functions in `OnPostLoadXexImage()` and linked both supplement units.
+  - `adapter/presentation_hooks.cpp` & `adapter/renut_tuning_shims.cpp`: Wired live 250ms rolling `g_hud_fps_x10`, `g_hud_min_fps_x10`, `g_hud_frame_ms_x10`, and `OnGpuFrame` -> `g_hud_gpu_ms_x10`.
+- **Build & Hardware Verification (`p007-newgame-hud`)**:
+  - Incremental build (`compiled=3, skipped=230`, `29` strong JC2 hooks, `0` foreign hooks, `72,705` default + `2,987` pathengine funcs) produced `jc2.elf` (`343,399,264` B, `SHA256: 1B61E48A3768DE02136470E9FA6F3B11398B484DB97FC805260578CD088AC859`) and `jc2.nro` (`90,601,669` B, `SHA256: E20D583111EBB93AEE0CEA6F5FAC9156B4EDEA9E5AB49C8A2C1F291A0F71421A`), remote-hash verified `100%` on hardware.
+  - Live run (`576,610` B, `8,507` lines, `320s` uptime, `0` crashes):
+    - **Title Screen**: Live green overlay confirmed `FPS 30.0  MIN 30.0  33.3MS  GPU 4.2MS`.
+    - **New Game Progression**: `0x828B9B80` resolved (`Registered vtable supplement: 93 default + 8 pathengine functions`), transitioned cleanly past Difficulty Select through loading cards (`FPS 9.9 -> 1.6`, `GPU 89.6 -> 90.1MS`, `NativeSwap` `#3,840`, `31,000+` command buffers, `oom=false`, `30,464` `audout` buffers with `peak_s16=0`).
+    - **Remaining Blocker**: Transition to the 3D opening scene stalls on black screen due to 1 newly reached missing guest function: `TSDBG missing guest function called: 0x82467CE8` (`7,371` hits, `0` other missing targets).
+- **Next (`p008` — Add `0x82467CE8` + Inside-`.pdata`/Pointer-Scanned Functions & Enter 3D World)**:
+  - Scan `.text` / `.data` / tail-branch targets for any additional un-registered entries (specifically `0x82467CE8`), add them to the supplement, rebuild incrementally, and capture first 3D Panau gameplay frame.

@@ -28,6 +28,8 @@ REXCVAR_DECLARE(std::string, log_level);
 
 extern "C" {
 void PathEngine_Register(rex::runtime::IModuleRegistrar* registrar);
+uint32_t Jc2RegisterDefaultVtableSupplement(rex::runtime::FunctionDispatcher* fd);
+uint32_t Jc2RegisterPathEngineVtableSupplement(rex::runtime::FunctionDispatcher* fd);
 
 // Minimal Vulkan ICD stubs required when NVK is not linked (SA2_SWITCH_NO_NVK=1).
 void* vk_icdGetInstanceProcAddr(void* instance, const char* name) {
@@ -177,7 +179,7 @@ class Jc2SwitchApp : public rex::ReXApp {
     ApplyBootLogLevels();
     renut::gpu::ConfigureRuntime(config);
     timeshift::renderer::SetCoordinatedBackendActive(true);
-    REXLOG_INFO("[jc2] Stage 2B GPU Bringup Build p006b-fence-fix (deko3d / ReNut)");
+    REXLOG_INFO("[jc2] Stage 2B GPU Bringup Build p007-newgame-hud (deko3d / ReNut)");
     std::fflush(stdout);
   }
 
@@ -214,6 +216,10 @@ class Jc2SwitchApp : public rex::ReXApp {
     fd->RegisterModule("pathengine.dll", kPathEngineCodeBase, PathEngine_Register);
     REXLOG_INFO("[jc2] Statically registered pathengine.dll ({:08X}-{:08X})",
                 kPathEngineCodeBase, kPathEngineCodeBase + kPathEngineCodeSize);
+    const uint32_t def_supp = Jc2RegisterDefaultVtableSupplement(fd);
+    const uint32_t pe_supp = Jc2RegisterPathEngineVtableSupplement(fd);
+    REXLOG_INFO("[jc2] Registered vtable supplement: {} default + {} pathengine functions",
+                def_supp, pe_supp);
     std::fflush(stdout);
   }
 
