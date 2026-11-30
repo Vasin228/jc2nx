@@ -7,6 +7,7 @@
 | Part 1 | Stage 1 Boot Diagnostic (`p001-boot`) | Verified on Hardware | `jc2.nro` `100,948,165` B, `3,087` PathEngine funcs wired, 8 guest threads active, 100s uptime, 0 crashes |
 | Part 2A | Stage 2A Shader Cache & D3D9 Map | Verified Offline | `807/807` (`100%`) `deko3d` `DKSH` (`4,726,668` B `BDKC` / `799` keys), `49` D3D fields + `48` hooks verified (`0` mismatches) |
 | Part 2B | Stage 2B `deko3d` + Command Buffers (`p004-cmdbuf-fix`) | Verified on Hardware | `29` strong JC2 hooks (`0` foreign), `jc2.nro` `108,492,997` B, `799` DKSH + `807` GLSL loaded, `NativeSwap` #60+ active, 0 exceptions |
+| Part 2B | Physical Memory Double-Offset Fix (`p005-phys-fix`) | Verified on Hardware | `jc2.nro` `90,577,093` B (`-17.9` MB), `15/15` sampled PS + `2/2` VS `hit=true` (`0` cache misses, `0` CS zero-init), `RenderThread frame #1` (`draws=3`, black frame / stalled swap), 60s uptime, 0 exceptions |
 
 ---
 
@@ -77,4 +78,9 @@
     - `BeginCommandBuffer` (`recording=true`) -> `EndCommandBuffer` (`oom=false`) -> `RunCommandBuffer` -> `RenderThread frame #10: fb=0x408E869C, has_tex=true, draws=9` -> `NativeSwap entry #60`.
     - Root cause of black frame isolated via `shader_runtime_bridge.cpp` log: VS physical pointers are `0xAF..`/`0xB1..` (`hit=true`), whereas PS physical pointers are `0xFFCA5000..0xFF9EA000` (all reading `phys_w0=0x00000000`, `hit=false`, `645` PS cache misses).
 - **Next (`p005` — Pixel Shader Physical Memory Fix)**:
-  - Inspect why `0xFF......` PS physical allocations (`sub_8288D800` -> `sub_821B5550` / `MmAllocatePhysicalMemoryEx`) read back zeros in `SdkShaderMemory::Virtual`/`Physical` (`CaptureShader`), fix the physical address translation, and verify live textured output on Switch.
+  - Fixed Switch `0xE0000000` double-offset bug (`p005-phys-fix`):
+    - **Root Cause**: On Switch (`REX_PLATFORM_SWITCH`), `MapViewsSwitch()` maps `0xE0000000..0xFFFFFFFF` at file offset `0x100001000` (`+0x1000` via 4 KB `svcMapProcessMemory`) with `PhysicalHeap` `host_address_offset = 0`, whereas `generated/{default,pathengine}/jc2_pch.h` defined `REX_PHYS_HOST_OFFSET` for `REX_PLATFORM_SWITCH || defined(__SWITCH__)`, applying a duplicate `+0x1000` shift to all accesses `>= 0xE0000000` (breaking all `0xFF......` pixel shader memory reads and critical sections at `0xECA614A8`).
+    - **Fix & Guard**: Restricted `REX_PHYS_HOST_OFFSET` in `generated/{default,pathengine}/jc2_pch.h` to Win32 / macOS ARM64, added `verify_switch_pch_headers()` pre-build guard in `tools/build_switch_app.py`, bumped `NRO_VERSION` / startup banners to `p005-phys-fix`, and added `-H Expect:` with `timeout_s=600` in `tools/deploy_to_switch.py`.
+    - **Build & Hardware Verification**: Clean rebuild (`compiled=230, skipped=1`, `29` strong JC2 hooks, `0` foreign hooks, `72,612` default + `2,979` pathengine funcs) produced `jc2.elf` (`343,251,048` B, `SHA256: 6BAE13D0FAEAB2699EA59D4C331EC8859534094365033E37803BAA11D42971F3`) and `jc2.nro` (`90,577,093` B, `SHA256: F18C4B4836584FC4BDE5C65C19261217C505EF8371523D1558F1A3E1CCEC82A3`), remote-hash verified `100%` on hardware. Live 60s run (`15,967` B / `170` lines): `799` DKSH + `807` GLSL loaded, `15/15` sampled PS (`#1..#700`) and `2/2` VS reported `hit=true` with `0` shader cache misses and `0` CS zero-init warnings, `RenderThread frame #1` (`draws=3`, `has_tex=true`, black frame / swap stalled at frame #1 with `Draw waits for memexport results`), `16` active guest threads, `0` crashes.
+- **Next (`p006` — Memexport Stall & Frame #2 Progression)**:
+  - Investigate why frame progression stops after `NativeSwap entry #1` (`Draw waits for memexport results`, `VS 7E0105608F89A307`, `PS FB1025F7C1F93A51`) so rendering advances past frame #1 to live title/menu visuals.

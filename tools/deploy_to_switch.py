@@ -33,7 +33,7 @@ def curl_upload(local_path: Path, base: str, remote_path: str, timeout_s: int = 
     url = f'{base}/files?path={encoded}'
     t0 = time.time()
     res = subprocess.run(
-        ['curl', '-sS', '--fail-with-body', '--max-time', str(timeout_s), '-T', str(local_path), url],
+        ['curl', '-sS', '--fail-with-body', '-H', 'Expect:', '--max-time', str(timeout_s), '-T', str(local_path), url],
         capture_output=True,
         text=True,
     )
@@ -88,7 +88,7 @@ def upload_autopilot(ip: str, port: int, game_data: Path | None, assets_only: bo
                     if info.get('hash', '').lower() == sha256_file(local_path).lower():
                         print(f'Unchanged {remote_path} (SHA256 match, skipped upload)', flush=True)
                         continue
-            curl_upload(local_path, base, remote_path, timeout_s=300)
+            curl_upload(local_path, base, remote_path, timeout_s=600)
             if check_hash:
                 verify_remote_hash(base, remote_path, local_path)
 

@@ -30,7 +30,7 @@ DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
 APP_NACP = BUILD_APP / 'jc2.nacp'
 NRO_TITLE = 'Just Cause 2'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p004-cmdbuf-fix')[:15]
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p005-phys-fix')[:15]
 GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O1')
 MAX_WORKERS = int(os.environ.get('JC2_JOBS', '4'))
 
@@ -432,12 +432,26 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
         print(f'ARTIFACT {p.name}: LastWriteTime={ts} | Size={st.st_size} bytes | SHA256={sha256_file(p).upper()}')
 
 
+def verify_switch_pch_headers():
+    for pch in (ROOT / 'generated/default/jc2_pch.h', ROOT / 'generated/pathengine/jc2_pch.h'):
+        if not pch.exists():
+            continue
+        lines = pch.read_text(encoding='utf-8', errors='ignore').splitlines()
+        for i, line in enumerate(lines):
+            if 'REX_PHYS_HOST_OFFSET' in line and i > 0:
+                cond = lines[i - 1]
+                if 'REX_PLATFORM_SWITCH' in cond or '__SWITCH__' in cond:
+                    raise AssertionError(
+                        f'{pch}: Switch double-shift bug in {cond!r} (xmemory already maps 0xE0000000 at +0x1000)')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--smoke', action='store_true')
     ap.add_argument('--force', action='store_true')
     args = ap.parse_args()
 
+    verify_switch_pch_headers()
     sdk_dir, sdk_out, renut_up, gen_inc, app_src, extra_objs = resolve_paths()
     build_core_and_adapters(sdk_dir, renut_up, args.force)
 
