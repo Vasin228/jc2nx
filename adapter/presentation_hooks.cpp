@@ -78,34 +78,39 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     }
 
     auto& registry = DeviceRegistryRuntime();
-    auto lease = registry.Acquire(device_va, false);
-    if (!lease) {
-      REXLOG_ERROR("[present] Swap failed: device 0x{:08X} lease unavailable", device_va);
-      ctx.r3.u64 = 0x80004005u;
-      return;
+    std::span<uint8_t> dev_span;
+    uint32_t swap_count_val = 0;
+    {
+      auto lease = registry.Acquire(device_va, false);
+      if (!lease) {
+        REXLOG_ERROR("[present] Swap failed: device 0x{:08X} lease unavailable", device_va);
+        ctx.r3.u64 = 0x80004005u;
+        return;
+      }
+
+      dev_span = registry.Memory().Map(device_va, allocation_bytes);
+      if (dev_span.size() < allocation_bytes) {
+        REXLOG_ERROR("[present] Swap failed: device 0x{:08X} memory map failed", device_va);
+        ctx.r3.u64 = 0x80004005u;
+        return;
+      }
+
+      lease->FlushSources(device_va);
+      FlushPendingDraw(device_va);
+      registry.Memory().RunCallbacks();
+      renut::gpu::SnapshotDeltasNewFrame();
+
+      const uint32_t current_fence = Word(dev_span, fence_tag);
+      Put(dev_span, present_fence_tag, current_fence);
+      Put(dev_span, swap_fence_tag, current_fence);
+      dev_span[swap_flags] &= ~0x10;
+
+      swap_count_val = Word(dev_span, swap_count) + 1;
+      Put(dev_span, swap_count, swap_count_val);
+
+      renut::gpu::Video::SetGammaRamp(dev_span.data() + gamma_ramp);
+      lease->sources.Submit();
     }
-
-    auto dev_span = registry.Memory().Map(device_va, allocation_bytes);
-    if (dev_span.size() < allocation_bytes) {
-      REXLOG_ERROR("[present] Swap failed: device 0x{:08X} memory map failed", device_va);
-      ctx.r3.u64 = 0x80004005u;
-      return;
-    }
-
-    lease->FlushSources(device_va);
-    FlushPendingDraw(device_va);
-    registry.Memory().RunCallbacks();
-    renut::gpu::SnapshotDeltasNewFrame();
-
-    const uint32_t current_fence = Word(dev_span, fence_tag);
-    Put(dev_span, present_fence_tag, current_fence);
-    Put(dev_span, swap_fence_tag, current_fence);
-    dev_span[swap_flags] &= ~0x10;
-
-    const uint32_t swap_count_val = Word(dev_span, swap_count) + 1;
-    Put(dev_span, swap_count, swap_count_val);
-
-    renut::gpu::Video::SetGammaRamp(dev_span.data() + gamma_ramp);
 
     if (swap_count_val > Word(dev_span, kPresentRetiredCount) + kMaxFramesInFlight) {
       timeshift::telemetry::FenceWaitScope wait_scope;

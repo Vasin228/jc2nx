@@ -30,7 +30,7 @@ DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
 APP_NACP = BUILD_APP / 'jc2.nacp'
 NRO_TITLE = 'Just Cause 2'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p005-phys-fix')[:15]
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p006b-fence-fix')[:15]
 GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O1')
 MAX_WORKERS = int(os.environ.get('JC2_JOBS', '4'))
 
