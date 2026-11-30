@@ -1,0 +1,210 @@
+#include "presentation_hooks.h"
+#include "device_registry.h"
+#include "draw_runtime_bridge.h"
+#include "shader_runtime_bridge.h"
+
+namespace timeshift::telemetry {
+extern std::atomic<uint32_t> g_telemetry_frame_draws;
+}  // namespace timeshift::telemetry
+#include "timeshift_device_layout.h"
+#include "perf_breakdown.h"
+
+#include "renut_engine/gpu/backend/memory_report.h"
+#include "renut_engine/gpu/backend/queued.h"
+#include "renut_engine/gpu/backend/render_thread.h"
+#include "renut_engine/gpu/backend/video.h"
+#include "renut_engine/gpu/guest/guest_memory.h"
+#include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/pipeline.h"
+#include "renut_engine/gpu/render/surfaces.h"
+#include "renut_engine/gpu/render/textures.h"
+
+#include <rex/logging.h>
+#include <rex/ppc.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <exception>
+#include <mutex>
+
+REX_EXTERN(__imp__sub_821BAC58);  // Swap
+REX_EXTERN(__imp__sub_821BA828);  // SynchronizeToPresentationInterval
+
+namespace timeshift::renderer {
+namespace {
+using namespace timeshift::d3d6274::layout;
+
+constexpr uint32_t kPresentRetiredCount = 16776;
+constexpr uint32_t kMaxFramesInFlight = 2;
+
+std::atomic<uint64_t> g_swap_calls{0};
+std::atomic<uint64_t> g_sync_calls{0};
+
+bool Owned(uint32_t device) {
+  return PresentationHooksEnabled() &&
+         DeviceLifecycleHooksEnabled() &&
+         DeviceRegistryRuntime().Contains(device);
+}
+
+uint32_t Word(std::span<const uint8_t> p, uint32_t at) {
+  return uint32_t(p[at]) << 24 | uint32_t(p[at + 1]) << 16 | uint32_t(p[at + 2]) << 8 | p[at + 3];
+}
+
+void Put(std::span<uint8_t> p, uint32_t at, uint32_t v) {
+  for (unsigned i = 0; i < 4; ++i) p[at + i] = uint8_t(v >> (24 - 8 * i));
+}
+}  // namespace
+
+bool PresentationHooksEnabled() { return ResourceHooksEnabled(); }
+
+void NativeSwap(PPCContext& ctx, uint8_t* base) {
+  const uint32_t device_va = ctx.r3.u32;
+  const uint32_t front_buffer_va = ctx.r4.u32;
+  (void)ctx.r5.u32;
+  const bool is_owned = Owned(device_va);
+
+  static std::atomic<uint64_t> s_swap_entry_count{0};
+  const uint64_t entry_num = ++s_swap_entry_count;
+  if (entry_num == 1 || (entry_num % 60) == 0) {
+    REXLOG_INFO("[present] NativeSwap entry #{}: dev=0x{:08X}, fb=0x{:08X}, owned={}",
+                entry_num, device_va, front_buffer_va, is_owned);
+    std::fflush(stdout);
+  }
+
+  try {
+    if (!is_owned) {
+      __imp__sub_821BAC58(ctx, base);
+      return;
+    }
+
+    auto& registry = DeviceRegistryRuntime();
+    auto lease = registry.Acquire(device_va, false);
+    if (!lease) {
+      REXLOG_ERROR("[present] Swap failed: device 0x{:08X} lease unavailable", device_va);
+      ctx.r3.u64 = 0x80004005u;
+      return;
+    }
+
+    auto dev_span = registry.Memory().Map(device_va, allocation_bytes);
+    if (dev_span.size() < allocation_bytes) {
+      REXLOG_ERROR("[present] Swap failed: device 0x{:08X} memory map failed", device_va);
+      ctx.r3.u64 = 0x80004005u;
+      return;
+    }
+
+    lease->FlushSources(device_va);
+    FlushPendingDraw(device_va);
+    registry.Memory().RunCallbacks();
+    renut::gpu::SnapshotDeltasNewFrame();
+
+    const uint32_t current_fence = Word(dev_span, fence_tag);
+    Put(dev_span, present_fence_tag, current_fence);
+    Put(dev_span, swap_fence_tag, current_fence);
+    dev_span[swap_flags] &= ~0x10;
+
+    const uint32_t swap_count_val = Word(dev_span, swap_count) + 1;
+    Put(dev_span, swap_count, swap_count_val);
+
+    renut::gpu::Video::SetGammaRamp(dev_span.data() + gamma_ramp);
+
+    if (swap_count_val > Word(dev_span, kPresentRetiredCount) + kMaxFramesInFlight) {
+      timeshift::telemetry::FenceWaitScope wait_scope;
+      while (swap_count_val > Word(dev_span, kPresentRetiredCount) + kMaxFramesInFlight) {
+        if (!renut::gpu::render_thread::WaitForFenceProgress(std::chrono::milliseconds(2))) {
+          break;
+        }
+        registry.Memory().RunCallbacks();
+      }
+    }
+
+    const uint64_t swap_ordinal = swap_count_val;
+    renut::gpu::render_thread::QueueFrame([device_va, front_buffer_va, swap_ordinal] {
+      using namespace renut::gpu;
+      PresentImage image{};
+      {
+        std::lock_guard lock(State().mutex);
+        if (front_buffer_va) {
+          image = FrontBufferImageLocked(front_buffer_va);
+          if (image.texture) {
+            State().last_front_buffer = front_buffer_va;
+          }
+        }
+        AdvanceTextureFrameLocked();
+        AdvanceStreamCacheFrameLocked();
+        LatchResolutionScaleLocked();
+      }
+
+      Video::NotePresentingSwap(swap_ordinal);
+      Video::Present(image.texture ? &image : nullptr);
+      if (swap_ordinal == 1 || swap_ordinal == 10 || swap_ordinal == 60) {
+        REXLOG_INFO("[present] RenderThread frame #{}: fb=0x{:08X}, has_tex={}, draws={}",
+                    swap_ordinal, front_buffer_va, image.texture != nullptr,
+                    timeshift::telemetry::g_telemetry_frame_draws.load(std::memory_order_relaxed));
+      }
+
+      {
+        std::lock_guard lock(State().mutex);
+        ::renut::gpu::SyncPipelineListLocked();
+      }
+      ::renut::gpu::MaybeReportMemory();
+
+      if (auto* dev = GuestPtr<uint8_t>(device_va)) {
+        auto& retired = *reinterpret_cast<be_u32*>(dev + kPresentRetiredCount);
+        retired = uint32_t(swap_ordinal);
+      }
+    });
+
+    registry.Memory().RunCallbacks();
+
+    const uint64_t call_idx = g_swap_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (call_idx == 1 || (call_idx % 60) == 0) {
+      const uint32_t retired = Word(dev_span, kPresentRetiredCount);
+      REXLOG_INFO("[present] Progress: frame #{}, swap_count={}, retired={}, in_flight={}",
+                  call_idx, swap_count_val, retired, swap_count_val - retired);
+      std::fflush(stdout);
+    }
+
+    ctx.r3.u64 = 0;  // S_OK
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[present] NativeSwap EXCEPTION: %s\n", e.what());
+    std::fflush(stderr);
+    ctx.r3.u64 = 0x80004005u;
+  }
+}
+
+void NativeSynchronizeToPresentationInterval(PPCContext& ctx, uint8_t* base) {
+  const uint32_t device_va = ctx.r3.u32;
+  const uint32_t immediate_flag = ctx.r4.u32;
+
+  try {
+    if (!Owned(device_va)) {
+      __imp__sub_821BA828(ctx, base);
+      return;
+    }
+    auto& registry = DeviceRegistryRuntime();
+    auto lease = registry.Acquire(device_va, false);
+    if (!lease) {
+      ctx.r3.u64 = 0x80004005u;
+      return;
+    }
+    auto dev_span = registry.Memory().Map(device_va, allocation_bytes);
+    if (dev_span.size() >= allocation_bytes) {
+      dev_span[swap_flags] |= 0x10;
+    }
+    const uint64_t call_idx = g_sync_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (call_idx == 1) {
+      REXLOG_INFO("[present] SynchronizeToPresentationInterval active (immediate={})", immediate_flag);
+      std::fflush(stdout);
+    }
+    ctx.r3.u64 = 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[present] SynchronizeToPresentationInterval EXCEPTION: %s\n", e.what());
+    std::fflush(stderr);
+    ctx.r3.u64 = 0x80004005u;
+  }
+}
+
+}  // namespace timeshift::renderer
+
+REX_EXTERN(sub_821BAC58) { timeshift::renderer::NativeSwap(ctx, base); }
+REX_EXTERN(sub_821BA828) { timeshift::renderer::NativeSynchronizeToPresentationInterval(ctx, base); }

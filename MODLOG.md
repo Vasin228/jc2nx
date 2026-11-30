@@ -5,6 +5,8 @@
 | Part | Build / Stage | Status | Key Metrics |
 |---|---|---|---|
 | Part 1 | Stage 1 Boot Diagnostic (`p001-boot`) | Verified on Hardware | `jc2.nro` `100,948,165` B, `3,087` PathEngine funcs wired, 8 guest threads active, 100s uptime, 0 crashes |
+| Part 2A | Stage 2A Shader Cache & D3D9 Map | Verified Offline | `807/807` (`100%`) `deko3d` `DKSH` (`4,726,668` B `BDKC` / `799` keys), `49` D3D fields + `48` hooks verified (`0` mismatches) |
+| Part 2B | Stage 2B `deko3d` + Command Buffers (`p004-cmdbuf-fix`) | Verified on Hardware | `29` strong JC2 hooks (`0` foreign), `jc2.nro` `108,492,997` B, `799` DKSH + `807` GLSL loaded, `NativeSwap` #60+ active, 0 exceptions |
 
 ---
 
@@ -33,3 +35,46 @@
   - Copy `archives_xenon/` + `sound/` to `sdmc:/switch/jc2/game/`.
   - Map `DeclUsage::Fog` (`0`) and build full 807-shader `.dksh` cache.
   - Scan `default.xex` D3D9 ring/device/draw/present functions and wire `deko3d` (`renut_engine`) renderer.
+
+---
+
+## Part 2A — Stage 2A: Complete 807-Shader `deko3d` Cache & D3D9 `2.0.9328` Map (2026-11-30)
+
+- **Complete Shader Pipeline (`tools/build_jc2_shaders.py`)**:
+  - Built JC2-local `XenosRecomp` with `X(Fog, 0, 23)` added to `RENUT_VERTEX_INPUT_LOCATIONS` and `-DTIMESHIFT_RECOMP` enabled (providing `DeclUsage::Fog` interpolator `oFog0`/`iFog0` at varying location `28` while preserving `POINTCOORD` at `23` and `POINTSIZE` at `24`).
+  - Translated all 899 containers in `Shaders_F.shader_bundle` (`182.93s`): **807 / 807** unique SPV shaders (`156` VS + `651` PS), **0** failures.
+  - Compiled all **807 / 807 (`100%`)** through `spirv-cross -> deko3d_glsl -> uam-host` in `144.02s`.
+  - Generated Switch runtime packages in `build/renut-switch/`:
+    - `spirv_cache.zst` (`1,250,361` B, `SHA256=77B773D37ED17F577BDEB51C0BB846FF3B5C08A32291477A3D4897DFF8AFB770`) + `shader_cache_switch.cpp`.
+    - `deko3d_glsl.bin` (`BDKG` v1, `807` entries, all round-trip verified, `2,583,688` B, `SHA256=812B9641276F91B764A76E0DE13EA5F2360E5EB76A2883B45D3C412575C9CFF4`) + `deko3d_glsl_switch.cpp`.
+    - `deko3d_shaders_f0.bin` (`BDKC` v1, `799` deduplicated unique `DKSH` records from `807` shaders, `4,726,668` B, `SHA256=9EEBDB67EF29C87BF685921C41BD148F6E304C6B89ACDE9B8B82DCCF2E22239E`).
+- **D3D9 `2.0.9328` Reverse-Engineering Map (`tools/scan_jc2_d3d.py` -> `adapter/jc2_d3d9328_profile.json`)**:
+  - Verified **49** `D3DDevice` / global anchors against `generated/default`:
+    - `device_bytes = 24320` (`align = 128`, `Direct3D_CreateDevice` `0x821BA370`), `VdGlobalDevice` IAT slots `0x820006B0` (XAM) / `0x820006B4` (Title).
+    - Ring/fence block matches `2.0.6274` (`ring=48`, `blocker_poll=10888`, `fence_completion=10896`, `fence_tag=10908`, `swap_fence_tag=10928`, `flags=10940..10942`, `legacy_segment_count=13408`).
+    - State snapshot block shifted `+184` (`vertex_declaration=11992`, `index_buffer=12612`, `render_targets=12616`, `depth_stencil=12632`, `stream_sources=12636`, `stream_strides=12704`, `textures=12720`, `viewport=12824`, `scissor_rect=12852`, `pixel_shader=12868`, `vertex_shader=12872`, `predication=12884`, `tile_count=12924`).
+    - Presentation/tail block shifted `+224` (`inline_ring_end=13652`, `command_buffer=13724`, `presentation_parameters=13752`, `presentation_interval=13804`, `auto_depth=15032`, `auto_front=15036`, `auto_back=15040`, `present_fence_tag=15148`, `critical_section0=15152`, `critical_section1=15180`, `gamma_ramp=15212`, `swap_count=16768`, `side_buffer=16936`, `hardware_sentinel0=21768`, `hardware_sentinel1=21772`, `performance_frequency=21796`, `behavior_flags=24192`).
+  - Verified **48** static hooks (`CDevice_Initialize` `0x821C3A40`, `InitializeRingBuffer` `0x821B9758`, `InitializePresentation` `0x821C3538`, `InitializeApiState` `0x821D5C10`, `ReleaseDevice` `0x821B9DC8`, `BlockOnFence` `0x821B8418` with `r7` no-kick flag, `CBlocker_Check` `0x821B9CA0`, `KickOff` `0x821B93E0`, `Swap` `0x821BAC58`, `BeginVertices` `0x82C761E8`, `DrawVertices` `0x82C76C38`, `DrawIndexedVertices` `0x82C77028`, `DrawIndexedVerticesUP` `0x82C76B98`, `ClearF` `0x821D88F0`, `Clear` `0x821D8A18`, `Resolve` `0x821CFDE8` with `sp+92`/`sp+100`, `BeginTiling` `0x821C7500`, `EndTiling` `0x821C7B60`, `SetPredication` `0x821C7390`, `XGRegisterVertexShader` `0x821C5368`, `XGRegisterPixelShader` `0x821C4A40`, `XGSetVertexDeclaration` `0x821C4E68`, `D3DResource_Destroy` `0x821C61E0`, plus state setters) and documented `3` non-present APIs (`DrawVerticesUP` stripped, shader/decl creation routed via `XG*` helpers).
+- **Next (Stage 2B — `deko3d` Bringup)**:
+  - Generate `adapter/jc2_device_layout.h`, link `plume` + `deko3d` + `renut_engine` + JC2 bootstrap/fence/swap/draw hooks into `p002-gpu-boot`, and deploy `jc2.nro` + `deko3d_shaders_f0.bin` to Switch (alongside `archives_xenon/` + `sound/`).
+
+---
+
+## Part 2B — Stage 2B: `deko3d` + Command-Buffer Bringup (`p002`..`p004`, 2026-11-30)
+
+- **`p002-gpu-boot` (`26` hooks)**:
+  - Wired `plume` (`deko3d`), `renut_engine`, `26` host shaders, and XDK `2.0.9328` adapter (`adapter/` + `integration/CMakeLists.txt`). `jc2.nro` `108,464,325` B (`SHA256=70BF643EFF68F03ED71B1F4F0A7D895591CC8F4EA4BD7174D071C7C1007C4641`).
+  - Deployed `archives_xenon/` + `sound/fmod/` (13 files, ~3.7 GB) + `deko3d_shaders_f0.bin` (`4,726,668` B) to Switch SD (`/switch/jc2/`).
+  - Live test booted `deko3d` (`3057` MB heap free, ZCULL/depth compression/tiled cache on, live overlay `FPS 0.0`) and 1 main (`type=1`) + 6 worker (`type=2`) devices, exposing two blockers: frozen `librexruntimerd.a` returned `sdmc:/switch/timeshift` from `GetExecutableFolder()`, and JC2 worker threads actively use `D3DDEVTYPE_COMMAND_BUFFER` (`sub_821BBA38`/`sub_821BC0C0`/`sub_821BC498`).
+- **`p003-cmdbuf` (`29` hooks)**:
+  - Fixed `NextToExecutable()` in `adapter/renut_tuning_shims.cpp` on Switch to resolve to `sdmc:/switch/jc2/`.
+  - Added `command_buffers.{h,cpp}` overlays (`RecordDeferredDraw` with `index_scratch`), `DeviceSources::ReclaimRecordingScratch()`, recording-aware draw/clear/resolve bridge, `m_Pending[0..1]` preservation across `Begin*Vertices`, and `adapter/command_buffer_hooks.cpp` (`sub_821BBA38`/`sub_821BC0C0`/`sub_821BC498`).
+  - Live test loaded `DKSH cache sdmc:/switch/jc2/deko3d_shaders_f0.bin: 799 variants` + `807` GLSL shaders, eliminated all `[device]`/`[draw]`/`[cmdbuf]` exceptions, and reached `NativeSwap` frame `#120`, while revealing `sub_821BBA38` (`BeginCommandBuffer`) returns `void` (`ctx.r3 == 1` from `KeGetCurrentProcessType`, bypassing `ctx.r3 == 0` guard) and `645` PS misses.
+- **`p004-cmdbuf-fix` (`29` hooks)**:
+  - Fixed `sub_821BBA38` to invoke `BeginRecording(device, command_buffer)` whenever `command_buffer != 0`, and added VS/PS `phys` + `RenderThread` diagnostics.
+  - Build: exit `0`, `ELF & linker-map audit PASS: 29 strong JC2 hooks verified, 0 foreign hooks`, `jc2.elf` `361,166,600` B (`SHA256=E686D157BEC52F6EC5092372ACC42277B94AC7052ED9FCDBDD795B066CB779C4`), `jc2.nro` `108,492,997` B (`SHA256=B7C79E45BC8995E1F802FD9B4C94BB301966921037A1E4B0270DBC6FAF705D1A`).
+  - Live Switch test (`pid=166`, `884` log lines, `0` exceptions):
+    - `BeginCommandBuffer` (`recording=true`) -> `EndCommandBuffer` (`oom=false`) -> `RunCommandBuffer` -> `RenderThread frame #10: fb=0x408E869C, has_tex=true, draws=9` -> `NativeSwap entry #60`.
+    - Root cause of black frame isolated via `shader_runtime_bridge.cpp` log: VS physical pointers are `0xAF..`/`0xB1..` (`hit=true`), whereas PS physical pointers are `0xFFCA5000..0xFF9EA000` (all reading `phys_w0=0x00000000`, `hit=false`, `645` PS cache misses).
+- **Next (`p005` — Pixel Shader Physical Memory Fix)**:
+  - Inspect why `0xFF......` PS physical allocations (`sub_8288D800` -> `sub_821B5550` / `MmAllocatePhysicalMemoryEx`) read back zeros in `SdkShaderMemory::Virtual`/`Physical` (`CaptureShader`), fix the physical address translation, and verify live textured output on Switch.

@@ -5,13 +5,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import argparse
 import hashlib
+import json
 import os
+import re
 import struct
 import subprocess
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD_CORE = ROOT / 'build/core-switch'
 BUILD_APP = ROOT / 'build/app-switch'
 BUILD_OBJ = BUILD_APP / 'obj'
 
@@ -23,26 +26,50 @@ AARCH64_NM = DEVKITPRO / 'devkitA64/bin/aarch64-none-elf-nm'
 ELF2NRO = DEVKITPRO / 'tools/bin/elf2nro'
 NACPTOOL = DEVKITPRO / 'tools/bin/nacptool'
 
+DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
+APP_NACP = BUILD_APP / 'jc2.nacp'
+NRO_TITLE = 'Just Cause 2'
+NRO_AUTHOR = 'vasin228'
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p004-cmdbuf-fix')[:15]
+GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O1')
+MAX_WORKERS = int(os.environ.get('JC2_JOBS', '4'))
 
-def resolve_sdk_paths():
+REQUIRED_JC2_HOOKS = {
+    # Lifecycle / ring
+    'sub_821BA370', 'sub_821B9DC8', 'sub_821B8F38', 'sub_821B93E0', 'sub_821B9610',
+    # Command buffers
+    'sub_821BBA38', 'sub_821BC0C0', 'sub_821BC498',
+    # Shader / resource capture & destroy
+    'sub_821C5368', 'sub_821C4A40', 'sub_821C4E68', 'sub_821C61E0',
+    # Draw / Clear / Resolve
+    'sub_82C76C38', 'sub_82C77028', 'sub_82C76B98', 'sub_82C761E8', 'sub_82C76680',
+    'sub_821D88F0', 'sub_821CFDE8',
+    # Tiling
+    'sub_821C7500', 'sub_821C7B60', 'sub_821C7390',
+    # Fence query / wait
+    'sub_821B9518', 'sub_821B8418', 'sub_821B9CA0', 'sub_821C3168',
+    # Callback & presentation
+    'sub_821B9700', 'sub_821BAC58', 'sub_821BA828',
+}
+
+
+def resolve_paths():
     sdk_dir_env = os.environ.get('REXGLUE_SDK_DIR', '').strip()
     sdk_dir = Path(sdk_dir_env) if sdk_dir_env else (ROOT / 'sdk')
     if not sdk_dir.exists():
-        print(
-            f'ERROR: ReXGlue SDK directory not found ({sdk_dir}). '
-            'Set REXGLUE_SDK_DIR=/path/to/rexglue-sdk.',
-            file=sys.stderr,
-        )
+        print(f'ERROR: ReXGlue SDK directory not found ({sdk_dir}). Set REXGLUE_SDK_DIR.', file=sys.stderr)
         sys.exit(1)
 
     sdk_out_env = os.environ.get('REXGLUE_SDK_OUT', '').strip()
     sdk_out = Path(sdk_out_env) if sdk_out_env else (sdk_dir / 'out/switch-arm64')
     if not sdk_out.exists():
-        print(
-            f'ERROR: ReXGlue Switch SDK libs not found ({sdk_out}). '
-            'Set REXGLUE_SDK_OUT=/path/to/switch-arm64.',
-            file=sys.stderr,
-        )
+        print(f'ERROR: ReXGlue Switch SDK libs not found ({sdk_out}). Set REXGLUE_SDK_OUT.', file=sys.stderr)
+        sys.exit(1)
+
+    up_env = os.environ.get('RENUT_UPSTREAM_DIR', '').strip()
+    renut_up = Path(up_env) if up_env else (ROOT.parent / 'timeshift-nx/upstream/sa2-nx/app').resolve()
+    if not (renut_up / 'src/renut_engine/gpu').exists():
+        print(f'ERROR: ReNut upstream not found ({renut_up}). Set RENUT_UPSTREAM_DIR.', file=sys.stderr)
         sys.exit(1)
 
     gen_inc_env = os.environ.get('REXGLUE_SDK_GEN_INCLUDE', '').strip()
@@ -51,11 +78,7 @@ def resolve_sdk_paths():
     app_src_env = os.environ.get('REXGLUE_SWITCH_APP_SRC', '').strip()
     app_src = Path(app_src_env) if app_src_env else (sdk_dir / 'src/ui/switch/rex_app_switch.cpp')
     if not app_src.exists():
-        print(
-            f'ERROR: rex_app_switch.cpp not found ({app_src}). '
-            'Set REXGLUE_SWITCH_APP_SRC=/path/to/rex_app_switch.cpp.',
-            file=sys.stderr,
-        )
+        print(f'ERROR: rex_app_switch.cpp not found ({app_src}). Set REXGLUE_SWITCH_APP_SRC.', file=sys.stderr)
         sys.exit(1)
 
     extra_objs = []
@@ -68,32 +91,112 @@ def resolve_sdk_paths():
                 sys.exit(1)
             extra_objs.append(p)
 
-    return sdk_dir, sdk_out, gen_inc, app_src, extra_objs
+    return sdk_dir, sdk_out, renut_up, gen_inc, app_src, extra_objs
 
 
-DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
-APP_NACP = BUILD_APP / 'jc2.nacp'
-NRO_TITLE = 'Just Cause 2'
-NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p001-boot')[:15]
-GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O1')
-MAX_WORKERS = int(os.environ.get('JC2_JOBS', '4'))
+def build_core_and_adapters(sdk_dir: Path, renut_up: Path, force: bool):
+    BUILD_CORE.mkdir(parents=True, exist_ok=True)
+    cache = BUILD_CORE / 'CMakeCache.txt'
+    if force or not cache.exists():
+        cfg_cmd = [
+            'cmake',
+            '-S', str(ROOT / 'integration'),
+            '-B', str(BUILD_CORE),
+            f'-DCMAKE_TOOLCHAIN_FILE={DEVKITPRO}/cmake/Switch.cmake',
+            '-DCMAKE_BUILD_TYPE=Release',
+            f'-DRENUT_UPSTREAM_DIR={renut_up}',
+            f'-DREXGLUE_SDK_DIR={sdk_dir}',
+            f'-DREXGLUE_SDK_THIRDPARTY={sdk_dir}/thirdparty',
+        ]
+        print('Configuring ReNut/deko3d integration via CMake...', flush=True)
+        res = subprocess.run(cfg_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print(res.stdout, file=sys.stderr)
+            print(res.stderr, file=sys.stderr)
+            sys.exit(1)
+
+    targets = [
+        'plume', 'plume_uam_local',
+        'jc2_renut_zstd', 'jc2_renut_smolv', 'jc2_renut_xxhash',
+        'jc2_renut_core', 'jc2_renut_tuning', 'jc2_renut_resource_hooks',
+        'jc2_renut_device_calls', 'jc2_renut_draw_hooks', 'jc2_renut_tiling',
+        'jc2_renut_sources', 'jc2_renut_lifecycle', 'jc2_renut_sdk_tiling',
+        'jc2_renut_fence_query', 'jc2_renut_fence_wait', 'jc2_renut_device_cleanup',
+        'jc2_renut_callback_hooks', 'jc2_renut_presentation_hooks',
+    ]
+    print(f'Building ReNut/deko3d core & JC2 adapters (-j{MAX_WORKERS})...', flush=True)
+    t0 = time.time()
+    bld_cmd = ['cmake', '--build', str(BUILD_CORE), f'-j{MAX_WORKERS}', '--target', *targets]
+    res = subprocess.run(bld_cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stdout, file=sys.stderr)
+        print(res.stderr, file=sys.stderr)
+        sys.exit(1)
+    print(f'Built CMake targets in {time.time() - t0:.2f}s', flush=True)
 
 
-def build_common_flags(sdk_dir: Path, gen_inc: Path) -> list[str]:
+def collect_cmake_objects() -> list[Path]:
+    cmds = json.loads((BUILD_CORE / 'compile_commands.json').read_text(encoding='utf-8'))
+    cmake_targets = [
+        ('jc2_renut_core', 27),
+        ('jc2_renut_tuning', 1),
+        ('jc2_renut_resource_hooks', 4),
+        ('jc2_renut_device_calls', 2),
+        ('jc2_renut_draw_hooks', 2),
+        ('jc2_renut_tiling', 2),
+        ('jc2_renut_sources', 2),
+        ('jc2_renut_lifecycle', 4),
+        ('jc2_renut_sdk_tiling', 2),
+        ('jc2_renut_fence_query', 1),
+        ('jc2_renut_fence_wait', 2),
+        ('jc2_renut_device_cleanup', 2),
+        ('jc2_renut_callback_hooks', 1),
+        ('jc2_renut_presentation_hooks', 1),
+    ]
+    objs: list[Path] = []
+    for target, expected in cmake_targets:
+        entries = [e for e in cmds if f'CMakeFiles/{target}.dir/' in e['command']]
+        if len(entries) != expected:
+            raise AssertionError(f'{target}: expected {expected} objects, got {len(entries)}')
+        for e in entries:
+            m = re.search(r' -o (\S+) -c ', e['command'])
+            if not m:
+                raise AssertionError(f'Missing -o in CMake command: {e["command"]}')
+            p = Path(e['directory']) / m[1]
+            if not p.exists():
+                raise AssertionError(f'Missing compiled CMake object: {p}')
+            objs.append(p)
+
+    uam_local = BUILD_CORE / 'plume/uam_local.o'
+    if not uam_local.exists():
+        raise AssertionError(f'Missing {uam_local}')
+    objs.append(uam_local)
+    return objs
+
+
+def build_common_flags(sdk_dir: Path, renut_up: Path, gen_inc: Path) -> list[str]:
     flags = [
         str(AARCH64_CXX),
         '-march=armv8-a+crc+crypto', '-mtune=cortex-a57', '-mtp=soft',
         '-ftls-model=local-exec', '-ffunction-sections', '-fdata-sections',
         '-D__SWITCH__', '-DNDEBUG', '-std=gnu++23', '-fPIE',
         '-DFMT_HEADER_ONLY', '-DNX',
+        '-DRENUT_RECOMP', '-DTIMESHIFT_RECOMP',
+        '-DTIMESHIFT_DEV_BUILD=0', '-DTIMESHIFT_DETAILED_TELEMETRY=0',
         '-DREXGLUE_PLATFORM_SWITCH=1', '-DSA2_SWITCH_NO_NVK=1',
         '-DSPDLOG_FMT_EXTERNAL', '-DVK_USE_PLATFORM_VI_NN',
+        f'-I{ROOT}/build/include',
+        f'-I{ROOT}/adapter',
         f'-I{sdk_dir}/include',
     ]
     if gen_inc.exists():
         flags.append(f'-I{gen_inc}')
     flags.extend([
+        f'-I{renut_up}/src',
+        f'-I{renut_up}/src/renut_engine/sa2_compat',
+        f'-I{renut_up}/thirdparty/plume',
+        f'-I{renut_up}/thirdparty/plume/contrib/Vulkan-Headers/include',
+        f'-I{renut_up}/thirdparty/reblue-XenosRecomp/XenosRecomp',
         f'-I{sdk_dir}/src/core',
         f'-I{sdk_dir}/thirdparty/simde',
         f'-I{sdk_dir}/thirdparty/fmt/include',
@@ -179,6 +282,76 @@ def run_compile(common_flags: list[str], jobs, force: bool):
                 print(f'Compile progress: {done}/{total} (compiled={compiled}, skipped={skipped}, {time.time() - t0:.1f}s)', flush=True)
 
 
+def detect_wrap_flags(archives_and_objs: list[Path]) -> list[str]:
+    defined = set()
+    for p in archives_and_objs:
+        if not p.exists():
+            continue
+        res = subprocess.run([str(AARCH64_NM), '--defined-only', str(p)], capture_output=True, text=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if parts:
+                    defined.add(parts[-1])
+    wraps = []
+    for sym in ('nvGpuChannelKickoff', 'nvioctlChannel_SubmitGpfifo'):
+        if f'__wrap_{sym}' in defined:
+            wraps.append(f'-Wl,--wrap={sym}')
+    return wraps
+
+
+def audit_elf(elf_path: Path, map_path: Path):
+    res = subprocess.run([str(AARCH64_NM), '--defined-only', str(elf_path)], capture_output=True, text=True, check=True)
+    strong_subs = set()
+    all_subs = set()
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        sym_type, sym_name = parts[1], parts[2]
+        if re.fullmatch(r'(?:sub_|__imp__sub_|renut_native_sub_|__wrap_)[0-9A-Za-z_]+', sym_name):
+            all_subs.add(sym_name)
+            if sym_type == 'T':
+                strong_subs.add(sym_name)
+
+    missing_or_weak = sorted(h for h in REQUIRED_JC2_HOOKS if h not in strong_subs)
+    if missing_or_weak:
+        raise AssertionError(f'Missing or non-strong JC2 hooks: {missing_or_weak}')
+
+    foreign = sorted(
+        s for s in all_subs
+        if s.startswith(('sub_00', 'sub_02', 'renut_native_sub_00', 'renut_native_sub_02'))
+    )
+    if foreign:
+        raise AssertionError(f'Found foreign TimeShift/SA2/Banjo hooks: {foreign[:10]}')
+
+    map_text = map_path.read_text(encoding='utf-8', errors='replace')
+    cur_obj = ''
+    origins = {}
+    for ln in map_text.splitlines():
+        m_obj = re.match(r'^(?:\s+|\s\S+\s+)0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+\s+(.+)$', ln)
+        if m_obj:
+            cur_obj = m_obj.group(1).strip()
+            continue
+        m_sym = re.match(r'^\s+0x[0-9a-fA-F]+\s+([^\s]+)$', ln)
+        if m_sym:
+            sym = m_sym.group(1)
+            if sym in REQUIRED_JC2_HOOKS:
+                origins[sym] = cur_obj
+
+    bad_origins = [(s, o) for s, o in origins.items() if not o or 'jc2_recomp.' in o]
+    if bad_origins:
+        raise AssertionError(f'JC2 hooks resolved to guest recomp instead of adapter: {bad_origins[:5]}')
+    missing_map = sorted(h for h in REQUIRED_JC2_HOOKS if h not in origins)
+    if missing_map:
+        raise AssertionError(f'JC2 hooks missing from linker map: {missing_map[:5]}')
+
+    def_syms = sum(1 for s in all_subs if s.startswith('sub_82'))
+    pe_syms = sum(1 for s in all_subs if s.startswith('sub_88'))
+    print(f'ELF & linker-map audit PASS: {len(REQUIRED_JC2_HOOKS)} strong JC2 hooks verified, '
+          f'0 foreign hooks, {def_syms} default funcs, {pe_syms} pathengine funcs')
+
+
 def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path]):
     for p in objects:
         b = p.read_bytes()
@@ -189,6 +362,9 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
     map_path = BUILD_APP / 'jc2.map'
     nro_path = BUILD_APP / 'jc2.nro'
 
+    plume_a = BUILD_CORE / 'plume/libplume.a'
+    wrap_flags = detect_wrap_flags([plume_a, *extra_objs])
+
     link_cmd = [
         str(AARCH64_CXX),
         '-march=armv8-a+crc+crypto', '-mtune=cortex-a57', '-mtp=soft',
@@ -198,8 +374,13 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
         '-fPIE', f'-specs={DEVKITPRO}/libnx/switch.specs',
         f'-Wl,-Map,{map_path}',
         '-Wl,--gc-sections',
+        *wrap_flags,
         *map(str, objects),
         '-Wl,--start-group',
+        str(plume_a),
+        str(BUILD_CORE / 'libjc2_renut_zstd.a'),
+        str(BUILD_CORE / 'libjc2_renut_smolv.a'),
+        str(BUILD_CORE / 'libjc2_renut_xxhash.a'),
         str(sdk_out / 'librexruntimerd.a'),
         str(sdk_out / 'librexui_vk.a'),
         str(sdk_out / 'libaes128rd.a'),
@@ -209,6 +390,7 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
         str(sdk_out / 'libfmtrd.a'),
         str(sdk_out / 'libxxhashrd.a'),
         *map(str, extra_objs),
+        '-ldeko3d',
         '-lavcodec',
         '-ldav1d',
         '-lswresample',
@@ -220,7 +402,7 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
         '-o', str(elf_path),
     ]
 
-    print('Linking jc2.elf...', flush=True)
+    print(f'Linking jc2.elf ({len(objects)} objects, wraps={wrap_flags})...', flush=True)
     t0 = time.time()
     res = subprocess.run(link_cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -242,13 +424,7 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
         print('elf2nro failed:', res.stderr, file=sys.stderr)
         sys.exit(1)
 
-    elf_hdr = elf_path.read_bytes()[:20]
-    assert elf_hdr[:6] == b'\x7fELF\x02\x01' and struct.unpack_from('<H', elf_hdr, 18)[0] == 183
-
-    nm_res = subprocess.run([str(AARCH64_NM), '--defined-only', str(elf_path)], capture_output=True, text=True, check=True)
-    def_syms = sum(1 for l in nm_res.stdout.splitlines() if ' sub_82' in l)
-    pe_syms = sum(1 for l in nm_res.stdout.splitlines() if ' sub_88' in l)
-    print(f'ELF symbol audit: {def_syms} default guest funcs (0x82*), {pe_syms} pathengine guest funcs (0x88*)')
+    audit_elf(elf_path, map_path)
 
     for p in (elf_path, nro_path):
         st = p.stat()
@@ -262,17 +438,21 @@ def main():
     ap.add_argument('--force', action='store_true')
     args = ap.parse_args()
 
-    sdk_dir, sdk_out, gen_inc, app_src, extra_objs = resolve_sdk_paths()
-    common_flags = build_common_flags(sdk_dir, gen_inc)
+    sdk_dir, sdk_out, renut_up, gen_inc, app_src, extra_objs = resolve_paths()
+    build_core_and_adapters(sdk_dir, renut_up, args.force)
 
+    common_flags = build_common_flags(sdk_dir, renut_up, gen_inc)
     BUILD_APP.mkdir(parents=True, exist_ok=True)
     jobs = collect_compile_jobs(args.smoke, app_src)
-    print(f'JC2 Switch build: {len(jobs)} units (opt={GUEST_OPT}, workers={MAX_WORKERS}, smoke={args.smoke})')
+    print(f'JC2 Switch compile: {len(jobs)} units (opt={GUEST_OPT}, workers={MAX_WORKERS}, smoke={args.smoke})')
     run_compile(common_flags, jobs, args.force)
     if args.smoke:
         print('Smoke compile PASSED.')
         return
-    link_and_package(sdk_out, extra_objs, [obj for _, obj, _ in jobs])
+
+    cmake_objs = collect_cmake_objects()
+    all_objs = [obj for _, obj, _ in jobs] + cmake_objs
+    link_and_package(sdk_out, extra_objs, all_objs)
 
 
 if __name__ == '__main__':

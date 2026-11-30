@@ -20,6 +20,9 @@
 #endif
 
 #include "jc2_init.h"
+#include "renut_engine/gpu/overlay/app_integration.h"
+#include "renut_engine/gpu/backend/video.h"
+#include "shader_runtime_bridge.h"
 
 REXCVAR_DECLARE(std::string, log_level);
 
@@ -172,11 +175,28 @@ class Jc2SwitchApp : public rex::ReXApp {
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
     ApplyBootLogLevels();
-    // Stage 1 detached diagnostic boot: no GPU plugin yet, trace kernel/FS/DLL init.
-    config.graphics = nullptr;
-    config.gpu_plugin.clear();
-    REXLOG_INFO("[jc2] Stage 1 Boot/Diagnostic Build p001-boot (detached headless mode)");
+    renut::gpu::ConfigureRuntime(config);
+    timeshift::renderer::SetCoordinatedBackendActive(true);
+    REXLOG_INFO("[jc2] Stage 2B GPU Bringup Build p004-cmdbuf-fix (deko3d / ReNut)");
     std::fflush(stdout);
+  }
+
+  std::optional<rex::PathConfig> OnFinalizePaths(
+      const rex::PathConfig& defaults,
+      std::function<void(rex::PathConfig)> resume) override {
+    if (!renut::gpu::StartRenderer(app_context(), [] { return nullptr; })) {
+      REXLOG_ERROR("[jc2] ReNut/deko3d StartRenderer failed");
+      app_context().QuitFromUIThread();
+      return std::nullopt;
+    }
+    REXLOG_INFO("[jc2] ReNut/deko3d renderer initialized");
+    ApplyBootLogLevels();
+    return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
+  }
+
+  void OnWindowPixelSizeChanged(uint32_t pixel_width, uint32_t pixel_height) override {
+    rex::ReXApp::OnWindowPixelSizeChanged(pixel_width, pixel_height);
+    renut::gpu::OnWindowResized();
   }
 
   void OnPostLoadXexImage() override {
@@ -202,6 +222,7 @@ class Jc2SwitchApp : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+    renut::gpu::ShutdownRenderer();
     REXLOG_INFO("[jc2] Jc2SwitchApp shutting down");
     rex::FlushLogging();
     rex::ReXApp::OnShutdown();
