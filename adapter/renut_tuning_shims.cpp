@@ -39,6 +39,8 @@ REXCVAR_DEFINE_BOOL(renut_deko3d_tiled_cache, true, "JC2/Renderer",
                     "Enable Deko3D tiled cache");
 REXCVAR_DEFINE_BOOL(renut_skip_shadows, false, "JC2/Renderer",
                     "Skip depth-only shadow passes");
+REXCVAR_DEFINE_STRING(jc2_shadow_mode, "Full", "JC2/Renderer",
+                      "Shadow map update mode: Full, Half, Off");
 REXCVAR_DEFINE_INT32(renut_far_plane_m, 0, "JC2/Renderer",
                      "Far plane override (0 = default)");
 REXCVAR_DEFINE_STRING(renut_force_level, "", "JC2/Renderer",
@@ -314,11 +316,15 @@ bool Jc2SrgbRtOn() {
   return on;
 }
 float Jc2OutputGamma() {
-  static const float g = []() {
-    const int pct = REXCVAR_GET(jc2_output_gamma_pct);
-    return (pct > 10 && pct <= 300 && pct != 100) ? float(pct) * 0.01f : 0.0f;
-  }();
-  return g;
+  const int pct = REXCVAR_GET(jc2_output_gamma_pct);
+  return (pct > 10 && pct <= 300 && pct != 100) ? float(pct) * 0.01f : 0.0f;
+}
+int Jc2ShadowMode() {
+  if (REXCVAR_GET(renut_skip_shadows)) return 2;
+  const std::string mode = REXCVAR_GET(jc2_shadow_mode);
+  if (mode == "Off") return 2;
+  if (mode == "Half") return 1;
+  return 0;
 }
 }  // namespace renut::gpu
 

@@ -33,7 +33,7 @@ DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
 APP_NACP = BUILD_APP / 'jc2.nacp'
 NRO_TITLE = 'Just Cause 2'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p030-clean')[:15]
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p031-corefix')[:15]
 GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O3')
 MAX_WORKERS = int(os.environ.get('JC2_JOBS', '8'))
 
@@ -53,9 +53,9 @@ REQUIRED_JC2_HOOKS = {
     'sub_821B9518', 'sub_821B8418', 'sub_821B9CA0', 'sub_821C3168',
     # Callback & presentation
     'sub_821B9700', 'sub_821BAC58', 'sub_821BA828',
-    # Fast HLE CRT, input, spinlock & constant setters
+    # Fast HLE CRT, input, spinlock, offline poll & constant setters
     'sub_82998650', 'sub_82997CF0', 'sub_821C4780', 'sub_821C4858',
-    'sub_82C73258', 'sub_82C73268', 'sub_829AF250',
+    'sub_82C73258', 'sub_82C73268', 'sub_829AF250', 'sub_8233CFA0',
     # Stage 2 D3D9 state setters + marks
     'sub_821C4E50', 'sub_821BF328', 'sub_821BF208', 'sub_821C2838',
     'sub_821C4A78', 'sub_821C4C80', 'sub_821BF730', 'sub_821BFA38',

@@ -2,6 +2,7 @@
 #include "perf_breakdown.h"
 #include "fast_sync.h"
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ppc.h>
 #include <rex/system/kernel_state.h>
@@ -9,6 +10,7 @@
 #include <rex/system/xthread.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <thread>
@@ -83,6 +85,18 @@ REX_EXTERN(__imp__sub_821B7BD0);  // WaitForSingleObjectEx
 REX_EXTERN(__imp__sub_82C71BE0);  // QueryPerformanceCounter (mftb)
 REX_EXTERN(__imp__XamInputGetState);
 
+REXCVAR_DECLARE(bool, renut_fps_overlay);
+REXCVAR_DECLARE(std::string, renut_fps_cap);
+REXCVAR_DECLARE(std::string, renut_resolution);
+REXCVAR_DECLARE(std::string, renut_fsr);
+REXCVAR_DECLARE(bool, renut_fxaa);
+REXCVAR_DECLARE(bool, renut_skip_shadows);
+REXCVAR_DECLARE(std::string, jc2_shadow_mode);
+REXCVAR_DECLARE(int32_t, jc2_output_gamma_pct);
+REXCVAR_DECLARE(std::string, renut_anisotropic_filtering);
+REXCVAR_DECLARE(bool, renut_deko3d_zcull);
+REXCVAR_DECLARE(bool, renut_deko3d_depth_compression);
+
 // XInputSetState(user_index, X_INPUT_VIBRATION*)
 REX_EXTERN(sub_82C73268) {
   const uint32_t user = ctx.r3.u32;
@@ -126,7 +140,173 @@ REX_EXTERN(sub_82C73258) {
     s_cached_rc = call.r3.u32;
     s_cached_tick = now;
     if (s_cached_rc == 0u) {
-      std::memcpy(s_cached_state, base + out_ptr, sizeof(s_cached_state));
+      uint8_t state[16]{};
+      std::memcpy(state, base + out_ptr, sizeof(state));
+
+      static uint16_t s_prev_buttons = 0;
+      static uint64_t s_start_down_ms = 0;
+      static bool s_start_hold_fired = false;
+      static uint64_t s_start_tap_until_ms = 0;
+      static uint16_t s_repeat_btn = 0;
+      static uint64_t s_repeat_next_ms = 0;
+
+      const uint64_t now_ms =
+          static_cast<uint64_t>(timeshift::telemetry::TicksToMs(now));
+      const uint16_t raw_buttons =
+          __builtin_bswap16(*reinterpret_cast<const uint16_t*>(state + 4));
+      uint16_t buttons = raw_buttons;
+
+      constexpr uint16_t kBtnUp = 0x0001u;
+      constexpr uint16_t kBtnDown = 0x0002u;
+      constexpr uint16_t kBtnLeft = 0x0004u;
+      constexpr uint16_t kBtnRight = 0x0008u;
+      constexpr uint16_t kBtnStart = 0x0010u;
+      constexpr uint16_t kBtnA = 0x1000u;
+      constexpr uint16_t kBtnB = 0x2000u;
+
+      const bool start_now = (buttons & kBtnStart) != 0;
+      const bool start_prev = (s_prev_buttons & kBtnStart) != 0;
+
+      if (start_now && !start_prev) {
+        s_start_down_ms = now_ms;
+        s_start_hold_fired = false;
+      } else if (start_now && !s_start_hold_fired && (now_ms - s_start_down_ms) >= 450ull) {
+        const bool next_open = !timeshift::telemetry::g_menu_open.load(std::memory_order_relaxed);
+        timeshift::telemetry::g_menu_open.store(next_open, std::memory_order_relaxed);
+        s_start_hold_fired = true;
+        s_repeat_btn = 0;
+      } else if (!start_now && start_prev && !s_start_hold_fired &&
+                 !timeshift::telemetry::g_menu_open.load(std::memory_order_relaxed)) {
+        s_start_tap_until_ms = now_ms + 80ull;
+      }
+
+      const bool menu_open = timeshift::telemetry::g_menu_open.load(std::memory_order_relaxed);
+      if (menu_open) {
+        auto step_dir = [&](uint16_t mask) -> bool {
+          if ((buttons & mask) == 0) return false;
+          if ((s_prev_buttons & mask) == 0) {
+            s_repeat_btn = mask;
+            s_repeat_next_ms = now_ms + 350ull;
+            return true;
+          }
+          if (s_repeat_btn == mask && now_ms >= s_repeat_next_ms) {
+            s_repeat_next_ms = now_ms + 120ull;
+            return true;
+          }
+          return false;
+        };
+
+        int cur = timeshift::telemetry::g_menu_cursor.load(std::memory_order_relaxed);
+        if (step_dir(kBtnUp)) {
+          cur = (cur + 10) % 11;
+          timeshift::telemetry::g_menu_cursor.store(cur, std::memory_order_relaxed);
+        } else if (step_dir(kBtnDown)) {
+          cur = (cur + 1) % 11;
+          timeshift::telemetry::g_menu_cursor.store(cur, std::memory_order_relaxed);
+        }
+
+        const int delta = step_dir(kBtnRight) ? 1 : (step_dir(kBtnLeft) ? -1 : 0);
+        const bool press_a = (buttons & kBtnA) != 0 && (s_prev_buttons & kBtnA) == 0;
+        const bool press_b = (buttons & kBtnB) != 0 && (s_prev_buttons & kBtnB) == 0;
+
+        if (press_b) {
+          timeshift::telemetry::g_menu_open.store(false, std::memory_order_relaxed);
+        } else if (delta != 0 || press_a) {
+          const int dir = (delta != 0) ? delta : 1;
+          switch (cur) {
+            case 0: REXCVAR_SET(renut_fps_overlay, !REXCVAR_GET(renut_fps_overlay)); break;
+            case 1: {
+              static constexpr const char* kFpsCaps[] = {"30", "60", "Off"};
+              const std::string cur_cap = REXCVAR_GET(renut_fps_cap);
+              int idx = 0;
+              for (int i = 0; i < 3; ++i) {
+                if (cur_cap == kFpsCaps[i]) { idx = i; break; }
+              }
+              idx = (idx + dir + 3) % 3;
+              REXCVAR_SET(renut_fps_cap, std::string(kFpsCaps[idx]));
+              break;
+            }
+            case 2: {
+              static constexpr const char* kResModes[] = {"Auto", "720p", "540p"};
+              const std::string cur_res = REXCVAR_GET(renut_resolution);
+              int idx = (cur_res == "480p") ? 2 : 1;
+              for (int i = 0; i < 3; ++i) {
+                if (cur_res == kResModes[i]) { idx = i; break; }
+              }
+              idx = (idx + dir + 3) % 3;
+              REXCVAR_SET(renut_resolution, std::string(kResModes[idx]));
+              break;
+            }
+            case 3: {
+              static constexpr const char* kFsrModes[] = {"Off", "Low", "Med", "High", "EASU"};
+              const std::string cur_fsr = REXCVAR_GET(renut_fsr);
+              int idx = 2;
+              for (int i = 0; i < 5; ++i) {
+                if (cur_fsr == kFsrModes[i]) { idx = i; break; }
+              }
+              idx = (idx + dir + 5) % 5;
+              REXCVAR_SET(renut_fsr, std::string(kFsrModes[idx]));
+              break;
+            }
+            case 4: REXCVAR_SET(renut_fxaa, !REXCVAR_GET(renut_fxaa)); break;
+            case 5: {
+              static constexpr const char* kShModes[] = {"Full", "Half", "Off"};
+              const std::string cur_sh = REXCVAR_GET(jc2_shadow_mode);
+              int idx = REXCVAR_GET(renut_skip_shadows) ? 2 : 0;
+              if (!REXCVAR_GET(renut_skip_shadows)) {
+                for (int i = 0; i < 3; ++i) {
+                  if (cur_sh == kShModes[i]) { idx = i; break; }
+                }
+              }
+              idx = (idx + dir + 3) % 3;
+              REXCVAR_SET(renut_skip_shadows, false);
+              REXCVAR_SET(jc2_shadow_mode, std::string(kShModes[idx]));
+              break;
+            }
+            case 6: {
+              static constexpr int32_t kGammas[] = {65, 72, 80, 90, 100};
+              const int32_t cur_g = REXCVAR_GET(jc2_output_gamma_pct);
+              int idx = 1;
+              for (int i = 0; i < 5; ++i) {
+                if (cur_g == kGammas[i]) { idx = i; break; }
+              }
+              idx = (idx + dir + 5) % 5;
+              REXCVAR_SET(jc2_output_gamma_pct, kGammas[idx]);
+              break;
+            }
+            case 7: {
+              static constexpr const char* kAfModes[] = {"Game", "2x", "4x", "8x"};
+              const std::string cur_af = REXCVAR_GET(renut_anisotropic_filtering);
+              int idx = 1;
+              for (int i = 0; i < 4; ++i) {
+                if (cur_af == kAfModes[i]) { idx = i; break; }
+              }
+              idx = (idx + dir + 4) % 4;
+              REXCVAR_SET(renut_anisotropic_filtering, std::string(kAfModes[idx]));
+              break;
+            }
+            case 8: REXCVAR_SET(renut_deko3d_zcull, !REXCVAR_GET(renut_deko3d_zcull)); break;
+            case 9: REXCVAR_SET(renut_deko3d_depth_compression, !REXCVAR_GET(renut_deko3d_depth_compression)); break;
+            case 10:
+              rex::cvar::SaveConfig("sdmc:/switch/jc2/jc2.toml");
+              timeshift::telemetry::g_menu_saved_until_ms.store(now_ms + 1500ull,
+                                                               std::memory_order_relaxed);
+              break;
+          }
+        }
+        std::memset(state + 4, 0, 12);
+      } else {
+        if (start_now && !s_start_hold_fired) {
+          buttons &= static_cast<uint16_t>(~kBtnStart);
+        } else if (now_ms < s_start_tap_until_ms) {
+          buttons |= kBtnStart;
+        }
+        *reinterpret_cast<uint16_t*>(state + 4) = __builtin_bswap16(buttons);
+      }
+
+      s_prev_buttons = raw_buttons;
+      std::memcpy(s_cached_state, state, sizeof(s_cached_state));
+      std::memcpy(base + out_ptr, state, sizeof(state));
     }
     ctx.r3.u64 = s_cached_rc;
     mutexUnlock(&s_pad_mtx);
@@ -169,6 +349,20 @@ REX_EXTERN(sub_829AF250) {
     if (p->exchange(one_be, std::memory_order_acquire) == 0u) {
       return;
     }
+  }
+}
+
+// Offline telemetry/leaderboard poll thread (sub_8233CFA0):
+// When offline (sub_826E8BE8 -> 0), the guest state machine loops endlessly with zero sleep,
+// burning 100% of one Switch Cortex-A57 core. Sleep 1s per iteration while active (base[0x82EEA600] != 0).
+REX_EXTERN(sub_8233CFA0) {
+  (void)ctx;
+  while (base[0x82EEA600u] != 0u) {
+#if defined(__SWITCH__)
+    svcSleepThread(1000000000ULL);
+#else
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+#endif
   }
 }
 

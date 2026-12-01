@@ -61,7 +61,7 @@ set(jc2_core_sources
     "${JC2_ROOT}/integration/renut_overrides/patched_command_buffers.cpp"
     "${JC2_GPU}/guest/guest_records.cpp"
     "${JC2_GPU}/overlay/app_integration.cpp"
-    "${JC2_GPU}/overlay/overlay_drawer.cpp"
+    "${JC2_ROOT}/integration/renut_overrides/patched_overlay_drawer.cpp"
     "${JC2_GPU}/overlay/overlay_ui.cpp"
     "${JC2_ROOT}/integration/renut_overrides/patched_draw.cpp"
     "${JC2_ROOT}/integration/renut_overrides/patched_format.cpp"

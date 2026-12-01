@@ -38,6 +38,7 @@ REXCVAR_DECLARE(bool, renut_skip_shadows);
 
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/gpu_profile.h"
+#include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/render/format.h"
@@ -1211,6 +1212,18 @@ struct Targets {
   uint32_t guest_width = 0, guest_height = 0;
   uint32_t msaa_scale_x = 1, msaa_scale_y = 1;
 };
+
+#if defined(TIMESHIFT_RECOMP)
+}  // namespace
+int Jc2ShadowMode();
+namespace {
+inline bool IsShadow1024DepthOnly(const Targets &t) {
+  return !t.color_count && t.depth && t.depth->width == 1024u && t.depth->height == 1024u;
+}
+inline bool SkipShadowUpdateThisFrame(int mode) {
+  return mode == 2 || (mode == 1 && (render_thread::FramesDone() & 1u) == 1u);
+}
+#endif
 
 // banjo-nx (2026-10-19, banjo_deko3d_depth_handover; "Depth hand-over" below): the targets of the draw whose textures
 // FillTextures binds (a destination is not sampled from the image of a target of its own draw), and what is done
@@ -4694,10 +4707,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
 #if defined(TIMESHIFT_RECOMP)
-  if (REXCVAR_GET(renut_skip_shadows) && !targets.color_count && targets.depth &&
-      targets.depth->width == 1024 && targets.depth->height == 1024) {
-    ++g_draw_drop_stats.no_targets;
-    return false;
+  {
+    const bool is_memexport = (export_count > 0) || (vs && vs->hash == 0x7E0105608F89A307ull);
+    if (!is_memexport && IsShadow1024DepthOnly(targets) && SkipShadowUpdateThisFrame(Jc2ShadowMode())) {
+      return true;
+    }
   }
 #endif
   if (targets.color_count > 0) {
@@ -6194,6 +6208,12 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
   Targets targets;
   if (!GatherTargets(device, targets))
     return;
+#if defined(TIMESHIFT_RECOMP)
+  if (Jc2ShadowMode() == 1 && (render_thread::FramesDone() & 1u) == 1u &&
+      IsShadow1024DepthOnly(targets)) {
+    return;
+  }
+#endif
 
   const uint32_t logical_w = std::max(1u, targets.width / targets.msaa_scale_x);
   const uint32_t logical_h = std::max(1u, targets.height / targets.msaa_scale_y);
@@ -6703,6 +6723,12 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = GetHostSurfaceLocked(source_va);
+#if defined(TIMESHIFT_RECOMP)
+  if (Jc2ShadowMode() == 1 && (render_thread::FramesDone() & 1u) == 1u &&
+      surface && surface->depth && surface->width == 1024u && surface->height == 1024u) {
+    return;
+  }
+#endif
   if (banjo::renut_gpu::ResolveTraceOn() && surface) {
     const ClearRect r = source_rect ? *source_rect : ClearRect{0, 0, -1, -1};
     RGPU_INFO("[trace] resolve {} {:08X} ({}x{} fmt {} samples {}) -> texture {:08X} at ({},{}) level {} slice {}, "
@@ -7045,11 +7071,8 @@ bool FrontBufferWrittenLocked(u32 texture_va) {
   return texture && texture->texture && texture->gpu_written;
 }
 
-float Jc2OutputGamma();
-
 PresentImage FrontBufferImageLocked(u32 texture_va) {
   PresentImage image;
-  image.gamma = Jc2OutputGamma();
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
     return image;

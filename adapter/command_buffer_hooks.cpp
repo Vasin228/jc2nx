@@ -255,7 +255,9 @@ REX_EXTERN(sub_821BC498) {  // RunCommandBuffer
       renut::gpu::RunReadyCallbacks();
       renut::gpu::QueueRunCommandBuffer(device, command_buffer);
     }
-    sa2::renut::MarkAll();
+    if (lease->title) {
+      sa2::renut::MarkAll();
+    }
 
     static std::atomic<uint64_t> s_run_count{0};
     const uint64_t n = s_run_count.fetch_add(1, std::memory_order_relaxed) + 1;

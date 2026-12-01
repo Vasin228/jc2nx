@@ -41,6 +41,10 @@ REX_EXTERN(__imp__sub_821BA828);  // SynchronizeToPresentationInterval
 REXCVAR_DEFINE_BOOL(jc2_guest_profiler, false, "JC2/Diag",
                     "Enable 268Hz guest hotspot sampler on Core 2");
 
+namespace renut::gpu {
+float Jc2OutputGamma();
+}  // namespace renut::gpu
+
 namespace timeshift::renderer {
 std::atomic<uint64_t> g_swap_calls{0};
 namespace {
@@ -165,7 +169,32 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
       swap_count_val = Word(dev_span, swap_count) + 1;
       Put(dev_span, swap_count, swap_count_val);
 
-      renut::gpu::Video::SetGammaRamp(dev_span.data() + gamma_ramp);
+      {
+        const float out_gamma = renut::gpu::Jc2OutputGamma();
+        if (out_gamma > 0.0f) {
+          static uint8_t s_raw_ramp[1536]{};
+          static uint8_t s_adj_ramp[1536]{};
+          static float s_last_gamma = -1.0f;
+          const uint8_t* raw = dev_span.data() + gamma_ramp;
+          if (s_last_gamma != out_gamma || std::memcmp(s_raw_ramp, raw, sizeof(s_raw_ramp)) != 0) {
+            std::memcpy(s_raw_ramp, raw, sizeof(s_raw_ramp));
+            s_last_gamma = out_gamma;
+            for (uint32_t i = 0; i < 768u; ++i) {
+              const uint32_t w = (uint32_t(raw[i * 2u]) << 8) | uint32_t(raw[i * 2u + 1u]);
+              const uint32_t v10 = (w >> 6) & 0x3FFu;
+              const float norm = float(v10) / 1023.0f;
+              const uint32_t adj10 = std::min<uint32_t>(
+                  1023u, static_cast<uint32_t>(std::pow(norm, out_gamma) * 1023.0f + 0.5f));
+              const uint16_t out_w = static_cast<uint16_t>(adj10 << 6);
+              s_adj_ramp[i * 2u] = static_cast<uint8_t>(out_w >> 8);
+              s_adj_ramp[i * 2u + 1u] = static_cast<uint8_t>(out_w & 0xFFu);
+            }
+          }
+          renut::gpu::Video::SetGammaRamp(s_adj_ramp);
+        } else {
+          renut::gpu::Video::SetGammaRamp(dev_span.data() + gamma_ramp);
+        }
+      }
       lease->sources.Submit();
     }
     timeshift::telemetry::g_prof_gt_swap_pre_ticks.fetch_add(

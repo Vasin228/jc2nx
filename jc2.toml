@@ -1,5 +1,6 @@
 log_level = "info"
 clock_no_scaling = true
+renut_resolution = "720p"
 sa2_renut_setter_marks = true
 sa2_renut_setter_marks_check = false
 sa2_renut_lockfree_queue = true
