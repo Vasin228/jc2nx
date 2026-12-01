@@ -494,6 +494,7 @@ struct DeltaChain {
   alignas(64) u8 const_shadow[512 * 16];  // sa2-nx: the float constants the render thread's device has (precise)
 };
 DeltaChain g_delta;
+std::atomic<const d3d::Device *> g_delta_device_atomic{nullptr};
 
 // The render thread's side: the device the chain's draws rebuild.
 alignas(64) u8 g_delta_device[d3d::kDeviceSnapshotSize];
@@ -716,6 +717,7 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
     capture->state.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
     std::memcpy(c.shadow, bytes, d3d::kDeviceSnapshotSize);
     c.device = device;
+    g_delta_device_atomic.store(device, std::memory_order_relaxed);
     c.vs = c.ps = 0;
     if (SetterMarksOn()) {  // sa2-nx (sa2_renut_setter_marks): marks from here on, for this device
       sa2::renut::g_setter_marks.device = device_va;
@@ -952,6 +954,7 @@ void SnapshotDeltasNewFrame() {
     return;
   std::lock_guard lock(g_delta.mutex);
   g_delta.device = nullptr;  // the frame's first draw rebases: whatever went wrong lasts a frame at most
+  g_delta_device_atomic.store(nullptr, std::memory_order_relaxed);
 }
 
 void ForgetSnapshotDeltas() {
@@ -959,6 +962,17 @@ void ForgetSnapshotDeltas() {
     return;
   std::lock_guard lock(g_delta.mutex);
   g_delta.device = nullptr;
+  g_delta_device_atomic.store(nullptr, std::memory_order_relaxed);
+}
+
+void ForgetSnapshotDeltasForDevice(const d3d::Device *device) {
+  if (!DeltasOn() || g_delta_device_atomic.load(std::memory_order_relaxed) != device)
+    return;
+  std::lock_guard lock(g_delta.mutex);
+  if (g_delta.device == device) {
+    g_delta.device = nullptr;
+    g_delta_device_atomic.store(nullptr, std::memory_order_relaxed);
+  }
 }
 
 std::string SnapshotDeltaReport() {
@@ -1049,6 +1063,7 @@ void QueueDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u
         g_deferred.erase(it);
         g_deferred_count.store(g_deferred.size(), std::memory_order_release);
         g_delta.device = nullptr;
+        g_delta_device_atomic.store(nullptr, std::memory_order_relaxed);
       }
     }
     DrawCapture *delta = CaptureDelta(device_va, call);

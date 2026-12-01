@@ -23,8 +23,11 @@
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/log.h"
+#include "renut_engine/gpu/sa2_line_compare.h"
 
 namespace renut::gpu {
+
+void ForgetSnapshotDeltasForDevice(const d3d::Device *device);
 
 namespace {
 
@@ -73,6 +76,24 @@ constexpr u32 ChunkSize(u32 i) {
   return i < kFetchChunks ? kChunkBytes
                           : std::min(kChunkBytes, kTailBytes - (i - kFetchChunks) * kChunkBytes);
 }
+
+#if defined(TIMESHIFT_RECOMP)
+constexpr u32 kPrivateUnreadBegin = 10880, kPrivateUnreadEnd = 11968;
+#else
+constexpr u32 kPrivateUnreadBegin = 11008, kPrivateUnreadEnd = 12224;
+#endif
+constexpr bool PlainChunkRead(u32 i) {
+  const u32 at = ChunkOffset(i);
+  return !(at >= kPrivateUnreadBegin && at + kChunkBytes <= kPrivateUnreadEnd);
+}
+constexpr uint64_t MakeReadPlainMask() {
+  uint64_t m = 0;
+  for (u32 i = 0; i < kPlainChunks; ++i)
+    if (PlainChunkRead(i))
+      m |= uint64_t(1) << i;
+  return m;
+}
+constexpr uint64_t kReadPlainChunks = MakeReadPlainMask();
 
 // Calls f(first, count) for each run of consecutive float constant groups in
 // an m_Pending mask (bit 63 - group).
@@ -270,23 +291,16 @@ size_t CopyIn(HostCommandBuffer &buffer, const u8 *data, size_t size) {
   return offset;
 }
 
-// Whether two whole chunks differ: fixed-size loads the compiler keeps inline
-// (and vectorizes), where a memcmp call per chunk cost more than the bytes.
+// Whether two whole chunks differ: NEON 64-byte compare on AArch64.
 bool ChunkDiffers(const u8 *a, const u8 *b) {
-  uint64_t diff = 0;
-  for (u32 k = 0; k < kChunkBytes; k += 8) {
-    uint64_t x, y;
-    std::memcpy(&x, a + k, 8);
-    std::memcpy(&y, b + k, 8);
-    diff |= x ^ y;
-  }
-  return diff != 0;
+  return sa2::renut::Line64Differs(a, b, true);
 }
 
 // The chunks of 'device' that differ from 'shadow', which takes them.
 uint64_t ChangedChunks(const u8 *device, u8 *shadow) {
   uint64_t changed = 0;
-  for (u32 i = 0; i < kPlainChunks; ++i) {
+  for (uint64_t rem = kReadPlainChunks; rem; rem &= rem - 1) {
+    const u32 i = u32(std::countr_zero(rem));
     const u32 at = ChunkOffset(i), size = ChunkSize(i);
     const bool differs = size == kChunkBytes ? ChunkDiffers(device + at, shadow + at)
                                              : std::memcmp(device + at, shadow + at, size) != 0;
@@ -302,17 +316,24 @@ uint64_t ChangedChunks(const u8 *device, u8 *shadow) {
 size_t CopyState(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty,
                  uint64_t vs_dirty, uint64_t ps_dirty) {
   auto &arena = buffer.arena;
-  arena.resize((arena.size() + 15) & ~size_t(15));
-  const size_t offset = arena.size();
+  const size_t offset = (arena.size() + 15) & ~size_t(15);
+  size_t total_bytes = 0;
+  for (uint64_t chunks = plain_dirty; chunks; chunks &= chunks - 1)
+    total_bytes += ChunkSize(u32(std::countr_zero(chunks)));
+  total_bytes += (size_t(std::popcount(vs_dirty)) + size_t(std::popcount(ps_dirty))) * kConstantGroupBytes;
+  arena.resize(offset + total_bytes);
+  u8 *dst = arena.data() + offset;
   for (uint64_t chunks = plain_dirty; chunks; chunks &= chunks - 1) {
     const u32 i = u32(std::countr_zero(chunks));
-    const u8 *from = device + ChunkOffset(i);
-    arena.insert(arena.end(), from, from + ChunkSize(i));
+    const u32 size = ChunkSize(i);
+    std::memcpy(dst, device + ChunkOffset(i), size);
+    dst += size;
   }
   for (const auto [dirty, base] : {std::pair{vs_dirty, kVertexShaderF}, std::pair{ps_dirty, kPixelShaderF}}) {
     ForEachGroupRun(dirty, [&](u32 first, u32 count) {
-      const u8 *from = device + base + first * kConstantGroupBytes;
-      arena.insert(arena.end(), from, from + count * kConstantGroupBytes);
+      const u32 bytes = count * kConstantGroupBytes;
+      std::memcpy(dst, device + base + first * kConstantGroupBytes, bytes);
+      dst += bytes;
     });
   }
   return offset;
@@ -385,7 +406,7 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   set.ps |= ps_dirty;
   for (auto &mask : device->m_Pending)
     mask = 0;
-  ForgetSnapshotDeltas();  // sa2-nx (2026-10-20): the masks went to the buffer, not to the next delta (queued.cpp)
+  ForgetSnapshotDeltasForDevice(device);  // only invalidate if this device is the main delta chain's
 
   Op &op = buffer.ops.emplace_back();
   op.kind = kind;
@@ -395,7 +416,7 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   const bool first = buffer.ops.size() == 1;
   const auto *bytes = reinterpret_cast<const u8 *>(device);
   const uint64_t changed = ChangedChunks(bytes, set.shadow);
-  op.plain_dirty = first ? kAllChunks : changed;
+  op.plain_dirty = first ? kReadPlainChunks : changed;
   op.vs_dirty = first ? ~uint64_t(0) : vs_dirty;
   op.ps_dirty = first ? ~uint64_t(0) : ps_dirty;
   op.state = CopyState(buffer, bytes, op.plain_dirty, op.vs_dirty, op.ps_dirty);

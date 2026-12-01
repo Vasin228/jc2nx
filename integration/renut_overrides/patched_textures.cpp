@@ -18,6 +18,8 @@
 #include "perf_breakdown.h"
 #endif
 
+#include <plume_render_interface.h>
+
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/d3d/d3d.h"
@@ -26,6 +28,8 @@
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/graphics_options.h"
 #include "renut_engine/gpu/backend/video.h"
+#include "jc2_memexport_tex.h"
+#include "export_tex_untile_cs.deko3d.h"
 
 #include <rex/cvar.h>
 
@@ -116,6 +120,333 @@ constexpr double kEvictMemoryShare = 0.85;
 constexpr uint64_t kLinearVerifyFrames = 30;
 constexpr uint64_t kUnlockWatchFrames = 8;
 constexpr uint32_t kDynamicChanges = 2;
+
+struct ExportTexUntilePush {
+  uint32_t src_offset;
+  uint32_t dst_offset;
+  uint32_t words_per_row;
+  uint32_t height;
+  uint32_t pitch_blocks;
+  uint32_t x_blocks;
+  uint32_t y_blocks;
+  uint32_t dst_row_pitch;
+  uint32_t flags;
+};
+
+struct ExportTexPipelineState {
+  std::unique_ptr<plume::RenderPipelineLayout> layout;
+  std::unique_ptr<plume::RenderShader> cs;
+  std::unique_ptr<plume::RenderPipeline> pipeline;
+  bool init_attempted = false;
+  static constexpr uint32_t kSrcSlots = kFramesInFlight + 1;  // 0..1 memexport, 2 assembled
+  std::unique_ptr<plume::RenderDescriptorSet> sets[kSrcSlots][kFramesInFlight];
+  const plume::RenderBuffer *set_src[kSrcSlots][kFramesInFlight] = {};
+  const plume::RenderBuffer *set_dst[kSrcSlots][kFramesInFlight] = {};
+  std::unique_ptr<plume::RenderBuffer> staging[kFramesInFlight];
+  uint64_t staging_capacity[kFramesInFlight] = {};
+  uint64_t staging_used[kFramesInFlight] = {};
+  std::unique_ptr<plume::RenderBuffer> assembled[kFramesInFlight];
+  uint64_t assembled_capacity[kFramesInFlight] = {};
+  uint64_t assembled_used[kFramesInFlight] = {};
+};
+
+ExportTexPipelineState &ExpTex() {
+  static auto *state = new ExportTexPipelineState();
+  return *state;
+}
+
+std::unordered_map<const HostTexture *, uint64_t> &ExportTextureSeqMap() {
+  static auto *m = new std::unordered_map<const HostTexture *, uint64_t>();
+  return *m;
+}
+
+bool EnsureExportTexPipelineLocked() {
+  auto &exp = ExpTex();
+  if (exp.pipeline)
+    return true;
+  if (exp.init_attempted)
+    return false;
+  exp.init_attempted = true;
+  plume::RenderDevice *device = Video::Device();
+  if (!device)
+    return false;
+
+  plume::RenderDescriptorSetBuilder buf_set;
+  buf_set.begin();
+  buf_set.addReadWriteByteAddressBuffer(0, 2);
+  buf_set.end();
+
+  plume::RenderPipelineLayoutBuilder layout;
+  layout.begin(false, false);
+  layout.addDescriptorSet(buf_set);
+  layout.addPushConstant(0, 1, sizeof(ExportTexUntilePush), plume::RenderShaderStageFlag::COMPUTE);
+  layout.end();
+  exp.layout = layout.create(device);
+
+  HostShaderBlob blob{};
+  blob.deko3d = g_export_tex_untile_cs_deko3d;
+  blob.deko3d_size = sizeof(g_export_tex_untile_cs_deko3d);
+  exp.cs = CreateHostShader(device, blob, "export_tex_untile_cs");
+  if (exp.layout && exp.cs) {
+    exp.pipeline = device->createComputePipeline(plume::RenderComputePipelineDesc(
+        exp.layout.get(), exp.cs.get(), 8, 8, 1));
+  }
+  if (!exp.pipeline) {
+    RGPU_WARN("Export texture untile compute pipeline creation failed; falling back to CPU wait");
+    return false;
+  }
+  exp.pipeline->setName("renut export tex untile");
+  return true;
+}
+
+bool EnsureExportStorageBufferLocked(std::unique_ptr<plume::RenderBuffer> &buf,
+                                     uint64_t &capacity, uint64_t needed_bytes,
+                                     const char *name) {
+  if (buf && capacity >= needed_bytes)
+    return true;
+  uint64_t grown = std::max<uint64_t>(capacity * 2, 4u << 20);
+  while (grown < needed_bytes)
+    grown *= 2;
+  if (buf)
+    Video::RetireLocked(std::move(buf));
+  buf = Video::Device()->createBuffer(
+      plume::RenderBufferDesc::DefaultBuffer(grown, StorageBufferFlags()));
+  capacity = buf ? grown : 0;
+  if (buf)
+    buf->setName(name);
+  return buf != nullptr;
+}
+
+uint32_t ComputeTextureMipLevels(const TextureFetch &fetch, uint32_t width, uint32_t height, uint32_t depth) {
+  const u32 largest = std::max({width, height, fetch.Dimension() == TextureDimension::Tex3D ? depth : 1u});
+  const u32 size_levels = 32 - u32(std::countl_zero(largest));
+  const u32 border = fetch.Border() ? 1 : 0;
+  const u32 pow2_w = 1u << (border + (32 - u32(std::countl_zero(std::max(1u, width - 2 * border - 1)))));
+  const u32 pow2_h = 1u << (border + (32 - u32(std::countl_zero(std::max(1u, height - 2 * border - 1)))));
+  const bool packed_base = fetch.PackedMips() && (pow2_w <= 16 || pow2_h <= 16);
+  const u32 max_mip_level = fetch.MaxMipLevel();
+  const bool has_mips = (fetch.MipPage() != 0) || packed_base || (fetch.PackedMips() && max_mip_level > 0);
+  const u32 target_levels = max_mip_level > 0 ? std::min(max_mip_level + 1, size_levels) : size_levels;
+  return (!has_mips || target_levels <= 1) ? 1 : target_levels;
+}
+
+bool UpdateTextureFromExportLocked(HostTexture &t, const TextureFetch &fetch,
+                                   uint32_t base_addr, uint32_t base_size,
+                                   const std::vector<TextureExportPiece> &pieces,
+                                   bool fully_covered) {
+  if (!EnsureExportTexPipelineLocked() || pieces.empty())
+    return false;
+  auto &s = State();
+  plume::RenderCommandList *cmd = s.command_list;
+  if (!cmd || !t.texture || t.mip_levels != 1 || t.stacked || t.depth != 1 ||
+      t.dimension != TextureDimension::Tex2D || t.info.conversion != TexelConversion::Copy) {
+    return false;
+  }
+
+  const uint32_t gbpb = t.info.guest_block_bytes;
+  if (gbpb != t.info.host_block_bytes || (gbpb != 2 && gbpb != 4 && gbpb != 8 && gbpb != 16))
+    return false;
+  const uint32_t bs = t.info.block_size;
+  const uint32_t blocks_w = (t.width + bs - 1) / bs;
+  const uint32_t blocks_h = (t.height + bs - 1) / bs;
+  const uint32_t row_bytes = blocks_w * gbpb;
+  if ((row_bytes & 3u) != 0)
+    return false;
+
+  const TextureLevelLayout layout = GetTextureLevelLayout(fetch, 0);
+  if (!layout.page)
+    return false;
+  if (gbpb == 2 && (layout.tail_x_blocks & 1u) != 0)
+    return false;
+
+  u32 bw = 1, bh = 1;
+  FormatBlockSize(fetch.Format(), bw, bh);
+  const uint32_t row_align = t.info.decoded_blocks ? 256u * bs : 256u;
+  const uint32_t row_pitch = (row_bytes + row_align - 1) / row_align * row_align;
+  const uint64_t dst_bytes = uint64_t(row_pitch) * blocks_h;
+  if (!dst_bytes)
+    return false;
+
+  auto &exp = ExpTex();
+  const uint32_t cur = s.frame;
+
+  // Determine whether the full range lives contiguously inside one memexport buffer.
+  bool single_contiguous = fully_covered && pieces[0].target_offset == 0;
+  if (single_contiguous) {
+    for (size_t i = 1; i < pieces.size(); ++i) {
+      if (pieces[i].slot != pieces[0].slot ||
+          pieces[i].target_offset != pieces[i - 1].target_offset + pieces[i - 1].size ||
+          pieces[i].src_offset != pieces[i - 1].src_offset + pieces[i - 1].size) {
+        single_contiguous = false;
+        break;
+      }
+    }
+  }
+
+  plume::RenderBuffer *src_buf = nullptr;
+  uint64_t src_base_offset = 0;
+  uint32_t src_idx = 0;
+  bool restores_export_barriers = false;
+  plume::RenderBuffer *touched_exports[kFramesInFlight] = {};
+  uint32_t touched_count = 0;
+
+  if (single_contiguous) {
+    src_buf = GetMemExportBufferLocked(pieces[0].slot);
+    if (!src_buf)
+      return false;
+    src_base_offset = pieces[0].src_offset;
+    src_idx = pieces[0].slot;
+  } else {
+    uint64_t &aused = exp.assembled_used[cur];
+    uint64_t aoff = (aused + 255ull) & ~255ull;
+    if (!exp.assembled[cur] || aoff + base_size > exp.assembled_capacity[cur]) {
+      if (!EnsureExportStorageBufferLocked(exp.assembled[cur], exp.assembled_capacity[cur],
+                                           base_size, "renut export tex assembled")) {
+        return false;
+      }
+      aused = 0;
+      aoff = 0;
+    }
+    plume::RenderBuffer *abuf = exp.assembled[cur].get();
+
+    bool slot_seen[kFramesInFlight] = {};
+    plume::RenderBufferBarrier copy_barriers[kFramesInFlight + 1];
+    uint32_t barrier_n = 0;
+    copy_barriers[barrier_n++] = plume::RenderBufferBarrier(abuf, plume::RenderBufferAccess::WRITE);
+    for (const TextureExportPiece &p : pieces) {
+      if (p.slot < kFramesInFlight && !slot_seen[p.slot]) {
+        slot_seen[p.slot] = true;
+        if (plume::RenderBuffer *mb = GetMemExportBufferLocked(p.slot)) {
+          touched_exports[touched_count++] = mb;
+          copy_barriers[barrier_n++] = plume::RenderBufferBarrier(mb, plume::RenderBufferAccess::READ);
+        }
+      }
+    }
+    cmd->barriers(plume::RenderBarrierStage::COPY, copy_barriers, barrier_n);
+
+    if (!fully_covered) {
+      const uint8_t *guest = GuestPhysicalPtr<const uint8_t>(base_addr);
+      if (!guest)
+        return false;
+      uint32_t cursor = 0;
+      for (const TextureExportPiece &p : pieces) {
+        if (p.target_offset > cursor) {
+          const uint32_t gap = p.target_offset - cursor;
+          UploadAllocation seed = Video::UploadsLocked().Allocate(gap, 256);
+          if (!seed)
+            return false;
+          std::memcpy(seed.cpu, guest + cursor, gap);
+          cmd->copyBufferRegion(plume::RenderBufferReference(abuf, aoff + cursor), seed.ref, gap);
+        }
+        cursor = p.target_offset + p.size;
+      }
+      if (cursor < base_size) {
+        const uint32_t gap = base_size - cursor;
+        UploadAllocation seed = Video::UploadsLocked().Allocate(gap, 256);
+        if (!seed)
+          return false;
+        std::memcpy(seed.cpu, guest + cursor, gap);
+        cmd->copyBufferRegion(plume::RenderBufferReference(abuf, aoff + cursor), seed.ref, gap);
+      }
+    }
+    for (const TextureExportPiece &p : pieces) {
+      plume::RenderBuffer *mb = GetMemExportBufferLocked(p.slot);
+      if (!mb)
+        return false;
+      cmd->copyBufferRegion(plume::RenderBufferReference(abuf, aoff + p.target_offset),
+                            plume::RenderBufferReference(mb, p.src_offset), p.size);
+    }
+
+    aused = aoff + base_size;
+    src_buf = abuf;
+    src_base_offset = aoff;
+    src_idx = ExportTexPipelineState::kSrcSlots - 1;
+    restores_export_barriers = true;
+  }
+
+  uint64_t &used = exp.staging_used[cur];
+  uint64_t dst_offset = (used + 255ull) & ~255ull;
+  if (!exp.staging[cur] || dst_offset + dst_bytes > exp.staging_capacity[cur]) {
+    if (!EnsureExportStorageBufferLocked(exp.staging[cur], exp.staging_capacity[cur],
+                                         dst_bytes, "renut export tex staging")) {
+      return false;
+    }
+    used = 0;
+    dst_offset = 0;
+  }
+  plume::RenderBuffer *dst_buf = exp.staging[cur].get();
+
+  if (!exp.sets[src_idx][cur] ||
+      exp.set_src[src_idx][cur] != src_buf ||
+      exp.set_dst[src_idx][cur] != dst_buf) {
+    Video::RetireLocked(std::move(exp.sets[src_idx][cur]));
+    plume::RenderDescriptorSetBuilder buf_set;
+    buf_set.begin();
+    buf_set.addReadWriteByteAddressBuffer(0, 2);
+    buf_set.end();
+    exp.sets[src_idx][cur] = buf_set.create(s.device.get());
+    if (!exp.sets[src_idx][cur])
+      return false;
+    exp.sets[src_idx][cur]->setBuffer(0, src_buf);
+    exp.sets[src_idx][cur]->setBuffer(1, dst_buf);
+    exp.set_src[src_idx][cur] = src_buf;
+    exp.set_dst[src_idx][cur] = dst_buf;
+  }
+
+  const uint32_t bpb_log2 = uint32_t(std::countr_zero(gbpb));
+  const uint32_t words_per_row = row_bytes >> 2;
+  ExportTexUntilePush push{};
+  push.src_offset = uint32_t(src_base_offset + layout.offset);
+  push.dst_offset = uint32_t(dst_offset);
+  push.words_per_row = words_per_row;
+  push.height = blocks_h;
+  push.pitch_blocks = layout.pitch_texels / bw;
+  push.x_blocks = layout.tail_x_blocks;
+  push.y_blocks = layout.tail_y_blocks;
+  push.dst_row_pitch = row_pitch;
+  push.flags = (bpb_log2 & 7u) | ((fetch.Endian() & 3u) << 3) | (fetch.Tiled() ? (1u << 5) : 0u);
+
+  static const uint32_t kProfileLabel = gpu_profile::Label("export texture untile");
+  gpu_profile::Mark(s, kProfileLabel);
+
+  plume::RenderBufferBarrier comp_barriers[kFramesInFlight + 2];
+  uint32_t comp_n = 0;
+  comp_barriers[comp_n++] = plume::RenderBufferBarrier(
+      src_buf, restores_export_barriers ? plume::RenderBufferAccess::READ : plume::RenderBufferAccess::WRITE);
+  comp_barriers[comp_n++] = plume::RenderBufferBarrier(dst_buf, plume::RenderBufferAccess::WRITE);
+  if (restores_export_barriers) {
+    for (uint32_t ti = 0; ti < touched_count; ++ti) {
+      comp_barriers[comp_n++] = plume::RenderBufferBarrier(
+          touched_exports[ti], plume::RenderBufferAccess::WRITE);
+    }
+  }
+  cmd->barriers(plume::RenderBarrierStage::COMPUTE, comp_barriers, comp_n);
+  cmd->setComputePipelineLayout(exp.layout.get());
+  cmd->setPipeline(exp.pipeline.get());
+  cmd->setComputeDescriptorSet(exp.sets[src_idx][cur].get(), 0);
+  cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+  cmd->dispatch((words_per_row + 7u) / 8u, (blocks_h + 7u) / 8u, 1);
+
+  const plume::RenderBufferBarrier copy_buf_barrier(dst_buf, plume::RenderBufferAccess::READ);
+  const plume::RenderTextureBarrier copy_tex_barrier(t.texture.get(), plume::RenderTextureLayout::COPY_DEST);
+  cmd->barriers(plume::RenderBarrierStage::COPY, &copy_buf_barrier, 1, &copy_tex_barrier, 1);
+  t.layout = plume::RenderTextureLayout::COPY_DEST;
+
+  const uint32_t copy_w = std::min(blocks_w * bs, std::max(1u, t.alloc_width));
+  const uint32_t copy_h = std::min(blocks_h * bs, std::max(1u, t.alloc_height));
+  const uint32_t row_texels = row_pitch / t.info.host_block_bytes * bs;
+  const bool vulkan = UsesVulkanBindings();
+  cmd->copyTextureRegion(
+      plume::RenderTextureCopyLocation::Subresource(t.texture.get(), 0, 0),
+      plume::RenderTextureCopyLocation::PlacedFootprint(
+          dst_buf, t.info.host, vulkan ? copy_w : blocks_w * bs,
+          vulkan ? copy_h : blocks_h * bs, 1, row_texels, dst_offset),
+      0, 0, 0, nullptr);
+
+  used = dst_offset + dst_bytes;
+  InvalidateBoundAfterComputeLocked();
+  return true;
+}
 
 uint32_t NullSlot(TextureDimension dimension) {
   switch (dimension) {
@@ -785,6 +1116,7 @@ void MaskedDesc(const TextureFetch &fetch, u32 out[6]) {
 
 void Retire(HostTexture &t) {
   ++g_texture_epoch;  // banjo-nx (CPU proposal 2)
+  ExportTextureSeqMap().erase(&t);
   DepthHandOverForgetLocked(t);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
   ColourHandOverForgetLocked(t);  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
   t.mips_pending = false;  // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips): nothing reads them now
@@ -1201,6 +1533,7 @@ uint64_t g_depth_epoch = 1;    // banjo-nx (2026-10-19, render-thread proposal 3
 void AdvanceTextureFrameLocked() {
   ++g_frame;
   g_texture_frame = g_frame;
+  ResetExportTexFrameLocked();
   ApplyUnlocksLocked();
   if (g_frame % kEvictCheckFrames == 0)
     EvictIdleTexturesLocked();
@@ -1568,15 +1901,40 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                 depth_source->guest_va);
     }
     CopyDepthWords(t, *depth_source);
-  } else if (!t.gpu_written && t.checked_frame != g_frame) {
-    t.checked_frame = g_frame;
-    if (!fetch.Tiled()) {
-      RefreshLinearLocked(t, fetch);
-    } else {
-      const uint64_t hash = CheckedHash(fetch, t, true);  // banjo-nx (2026-10-19, render-thread proposal 1)
-      if (!t.uploaded || hash != t.content_hash) {
-        t.content_hash = hash;
-        t.uploaded = Upload(t, fetch, false);
+  } else if (!t.gpu_written) {
+    bool handled_by_gpu_export = false;
+    if (CanGpuUpdateTextureFromExport(fetch)) {
+      u32 pages[2], sizes[2];
+      TextureGuestExtent(fetch, pages, sizes);
+      static std::vector<TextureExportPiece> exp_pieces;
+      bool exp_full = false;
+      uint64_t exp_seq = 0;
+      if (pages[0] && sizes[0] &&
+          FindTextureExportRange(pages[0] << 12, sizes[0], exp_pieces, exp_full, exp_seq)) {
+        uint64_t &done_seq = ExportTextureSeqMap()[&t];
+        if (t.uploaded && done_seq == exp_seq) {
+          t.checked_frame = g_frame;
+          handled_by_gpu_export = true;
+        } else if (UpdateTextureFromExportLocked(t, fetch, pages[0] << 12, sizes[0], exp_pieces,
+                                                 exp_full)) {
+          done_seq = exp_seq;
+          t.uploaded = true;
+          t.resolve_signature = 0;
+          t.checked_frame = g_frame;
+          handled_by_gpu_export = true;
+        }
+      }
+    }
+    if (!handled_by_gpu_export && t.checked_frame != g_frame) {
+      t.checked_frame = g_frame;
+      if (!fetch.Tiled()) {
+        RefreshLinearLocked(t, fetch);
+      } else {
+        const uint64_t hash = CheckedHash(fetch, t, true);  // banjo-nx (2026-10-19, render-thread proposal 1)
+        if (!t.uploaded || hash != t.content_hash) {
+          t.content_hash = hash;
+          t.uploaded = Upload(t, fetch, false);
+        }
       }
     }
     // banjo-nx (2026-10-19, the colour flash): a texture neither a resolve nor an upload filled is sampled with what
@@ -1675,6 +2033,46 @@ void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t s
   std::memcpy(entry.pages, pages, sizeof(entry.pages));
   std::memcpy(entry.sizes, sizes, sizeof(entry.sizes));
   entry.valid = true;
+}
+
+bool CanGpuUpdateTextureFromExport(const TextureFetch &fetch) {
+  if (!fetch.IsTexture() || fetch.Dimension() != TextureDimension::Tex2D || fetch.Stacked())
+    return false;
+  u32 width = 0, height = 0, depth = 1;
+  fetch.Size(width, height, depth);
+  if (!width || !height || depth != 1)
+    return false;
+  if (ComputeTextureMipLevels(fetch, width, height, depth) != 1)
+    return false;
+  const TextureFormatInfo info = GetTextureFormatInfo(fetch.Format(), AllSigned(fetch));
+  if (info.host == plume::RenderFormat::UNKNOWN || info.conversion != TexelConversion::Copy ||
+      info.guest_block_bytes != info.host_block_bytes) {
+    return false;
+  }
+  const uint32_t gbpb = info.guest_block_bytes;
+  if (gbpb != 2 && gbpb != 4 && gbpb != 8 && gbpb != 16)
+    return false;
+  const uint32_t bs = info.block_size;
+  const uint32_t blocks_w = (width + bs - 1) / bs;
+  if (((blocks_w * gbpb) & 3u) != 0)
+    return false;
+  const TextureLevelLayout layout = GetTextureLevelLayout(fetch, 0);
+  if (!layout.page)
+    return false;
+  if (gbpb == 2 && (layout.tail_x_blocks & 1u) != 0)
+    return false;
+  u32 pages[2], sizes[2];
+  TextureGuestExtent(fetch, pages, sizes);
+  return pages[0] != 0 && sizes[0] != 0 && pages[1] == 0;
+}
+
+void ResetExportTexFrameLocked() {
+  const uint32_t cur = State().frame;
+  if (cur < kFramesInFlight) {
+    auto &exp = ExpTex();
+    exp.staging_used[cur] = 0;
+    exp.assembled_used[cur] = 0;
+  }
 }
 
 HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format, RenderScale scale,

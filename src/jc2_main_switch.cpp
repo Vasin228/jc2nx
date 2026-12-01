@@ -23,6 +23,9 @@
 #include <rex/ui/windowed_app.h>
 #include <rex/ui/windowed_app_context.h>
 
+REXCVAR_DEFINE_BOOL(jc2_dump_threads, false, "JC2/Diag",
+                    "Dump kernel threads every 20s");
+
 extern "C" {
 // Weakly referenced by librexruntimerd.a; counter available for boot diagnostics.
 std::atomic<uint64_t> g_jc2_audout_buffers{0};
@@ -166,7 +169,7 @@ class Jc2SwitchAppContext : public WindowedAppContext {
         std::fflush(stdout);
       }
 
-      if ((now - last_dump_tp) >= std::chrono::seconds(20)) {
+      if (REXCVAR_GET(jc2_dump_threads) && (now - last_dump_tp) >= std::chrono::seconds(20)) {
         last_dump_tp = now;
         jc2::diag::g_live_diag.ui_dump_count.fetch_add(1, std::memory_order_relaxed);
         if (auto* ks = rex::system::kernel_state()) {
@@ -202,11 +205,12 @@ int main(int argc, char* argv[]) {
   FILE* log_fp = std::freopen("sdmc:/switch/jc2/jc2.log", "w", stdout);
   if (log_fp) {
     dup2(fileno(stdout), fileno(stderr));
-    setvbuf(stdout, nullptr, _IONBF, 0);
+    static char s_stdout_buf[65536];
+    setvbuf(stdout, s_stdout_buf, _IOFBF, sizeof(s_stdout_buf));
     setvbuf(stderr, nullptr, _IONBF, 0);
   }
 
-  std::printf("=== Just Cause 2 Switch Stage 2B GPU Bringup (p024-cb-bright) ===\n");
+  std::printf("=== Just Cause 2 Switch Stage 2B GPU Bringup (p029-fast-sync) ===\n");
   std::fflush(stdout);
 
   static char default_arg0[] = "jc2";

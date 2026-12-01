@@ -9,6 +9,7 @@ extern std::atomic<uint32_t> g_telemetry_frame_draws;
 #include "timeshift_device_layout.h"
 #include "perf_breakdown.h"
 #include "live_diag.h"
+#include "guest_profiler.h"
 #if defined(__SWITCH__)
 #include <switch.h>
 #endif
@@ -23,6 +24,7 @@ extern std::atomic<uint32_t> g_telemetry_frame_draws;
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ppc.h>
 #include <algorithm>
@@ -34,6 +36,9 @@ extern std::atomic<uint32_t> g_telemetry_frame_draws;
 
 REX_EXTERN(__imp__sub_821BAC58);  // Swap
 REX_EXTERN(__imp__sub_821BA828);  // SynchronizeToPresentationInterval
+
+REXCVAR_DEFINE_BOOL(jc2_guest_profiler, true, "JC2/Diag",
+                    "Enable 268Hz guest hotspot sampler on Core 2");
 
 namespace timeshift::renderer {
 std::atomic<uint64_t> g_swap_calls{0};
@@ -70,6 +75,15 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
 
   static std::atomic<uint64_t> s_swap_entry_count{0};
   const uint64_t entry_num = ++s_swap_entry_count;
+  if (!timeshift::telemetry::t_is_game_thread) {
+    timeshift::telemetry::t_is_game_thread = true;
+#if defined(__SWITCH__)
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x25);
+#endif
+  }
+#if defined(__SWITCH__)
+  jc2::profiler::NoteGameThread(REXCVAR_GET(jc2_guest_profiler));
+#endif
   jc2::diag::g_live_diag.swap_stage.store(1, std::memory_order_release);
   jc2::diag::g_live_diag.last_swap_tick.store(jc2::diag::ReadSysTick(), std::memory_order_relaxed);
   if (entry_num == 1 || (entry_num % 60) == 0) {
@@ -281,6 +295,8 @@ void NativeSynchronizeToPresentationInterval(PPCContext& ctx, uint8_t* base) {
 REX_EXTERN(sub_821BAC58) { timeshift::renderer::NativeSwap(ctx, base); }
 REX_EXTERN(sub_821BA828) { timeshift::renderer::NativeSynchronizeToPresentationInterval(ctx, base); }
 
+extern "C" void Jc2LogPerf5b(double gt_div);
+
 extern "C" void Jc2LogHeartbeatStats(uint64_t elapsed_s, uint64_t audout) {
   using namespace timeshift::telemetry;
   uint64_t mem_used = 0;
@@ -351,5 +367,48 @@ extern "C" void Jc2LogHeartbeatStats(uint64_t elapsed_s, uint64_t audout) {
     REXLOG_INFO(
         "[perf3] cb_beg={:.1f}ms cb_end={:.1f}ms cb_run={:.1f}ms cb_qbs={:.1f}ms",
         cb_beg, cb_end, cb_run, cb_qbs);
+    const uint64_t hk_mc = g_prof_hk_memcpy.exchange(0, std::memory_order_relaxed);
+    const uint64_t hk_mcb = g_prof_hk_memcpy_bytes.exchange(0, std::memory_order_relaxed);
+    const uint64_t hk_ms = g_prof_hk_memset.exchange(0, std::memory_order_relaxed);
+    const uint64_t hk_msb = g_prof_hk_memset_bytes.exchange(0, std::memory_order_relaxed);
+    const uint64_t hk_vs = g_prof_hk_vscf.exchange(0, std::memory_order_relaxed);
+    const uint64_t hk_ps = g_prof_hk_pscf.exchange(0, std::memory_order_relaxed);
+    if (hk_mc || hk_ms || hk_vs || hk_ps) {
+      REXLOG_INFO(
+          "[perf4] memcpy={}({:.1f}MB) memset={}({:.1f}MB) vscf={} pscf={}",
+          hk_mc, double(hk_mcb) / (1024.0 * 1024.0),
+          hk_ms, double(hk_msb) / (1024.0 * 1024.0),
+          hk_vs, hk_ps);
+    }
+    {
+      const uint64_t rs_all = g_prof_relsem_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t rs_gt = g_prof_relsem_gt_cnt.exchange(0, std::memory_order_relaxed);
+      const double rs_ms = TicksToMs(g_prof_relsem_gt_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const uint64_t wm_all = g_prof_wfmo_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t wm_gt = g_prof_wfmo_gt_cnt.exchange(0, std::memory_order_relaxed);
+      const double wm_ms = TicksToMs(g_prof_wfmo_gt_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const uint64_t wm_nsum = g_prof_wfmo_n_sum.exchange(0, std::memory_order_relaxed);
+      const uint64_t wm_wall = g_prof_wfmo_all_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t wm_inf = g_prof_wfmo_inf_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t wm_z = g_prof_wfmo_zero_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t wm_tmo = g_prof_wfmo_tmo_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t ws_all = g_prof_wfso_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t ws_gt = g_prof_wfso_gt_cnt.exchange(0, std::memory_order_relaxed);
+      const double ws_ms = TicksToMs(g_prof_wfso_gt_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const uint64_t ws_inf = g_prof_wfso_inf_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t ws_z = g_prof_wfso_zero_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t ws_tmo = g_prof_wfso_tmo_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t qpc_all = g_prof_qpc_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t qpc_gt = g_prof_qpc_gt_cnt.exchange(0, std::memory_order_relaxed);
+      const double qpc_ms = TicksToMs(g_prof_qpc_gt_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      REXLOG_INFO(
+          "[perf5] relsem={}/gt={}:{:.1f}ms wfmo={}/gt={}:{:.1f}ms(n={},all={},inf={},z={},tmo={}) wfso={}/gt={}:{:.1f}ms(inf={},z={},tmo={}) qpc={}/gt={}:{:.1f}ms",
+          rs_all, rs_gt, rs_ms, wm_all, wm_gt, wm_ms, wm_nsum, wm_wall, wm_inf, wm_z, wm_tmo,
+          ws_all, ws_gt, ws_ms, ws_inf, ws_z, ws_tmo, qpc_all, qpc_gt, qpc_ms);
+    }
+#if defined(__SWITCH__)
+    Jc2LogPerf5b(gt_div);
+    jc2::profiler::FlushWindow();
+#endif
   }
 }

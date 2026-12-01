@@ -132,7 +132,8 @@ jc2_adapter_lib(jc2_renut_device_calls
     "${JC2_ROOT}/adapter/device_guest_calls.cpp")
 jc2_adapter_lib(jc2_renut_draw_hooks
     "${JC2_ROOT}/adapter/draw_hooks.cpp"
-    "${JC2_ROOT}/adapter/draw_runtime_bridge.cpp")
+    "${JC2_ROOT}/adapter/draw_runtime_bridge.cpp"
+    "${JC2_ROOT}/adapter/fast_hooks.cpp")
 jc2_adapter_lib(jc2_renut_tiling
     "${JC2_ROOT}/adapter/tiling.cpp"
     "${JC2_ROOT}/adapter/tiling_guest_calls.cpp")

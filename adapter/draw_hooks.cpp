@@ -10,7 +10,9 @@
 #include "renut_engine/gpu/sa2_setter_marks.h"
 #include <rex/cvar.h>
 #include <rex/ppc.h>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 
 REXCVAR_DEFINE_BOOL(renut_skip_orig_d3d, true, "Renut",
@@ -96,7 +98,6 @@ REX_EXTERN(sub_82C76C38) {  // DrawVertices
     timeshift::renderer::FlushPendingDraw(device);
     timeshift::renderer::DrawPrimitive(device, prim, start, count);
     timeshift::renderer::ConsumeImmediatePending(device);
-    sa2::renut::MarkAll();
     static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
     if (!skip_orig) {
       __imp__sub_82C76C38(ctx, base);
@@ -133,7 +134,6 @@ REX_EXTERN(sub_82C77028) {  // DrawIndexedVertices
     timeshift::renderer::FlushPendingDraw(device);
     timeshift::renderer::DrawIndexed(device, prim, base_vtx, start_idx, count);
     timeshift::renderer::ConsumeImmediatePending(device);
-    sa2::renut::MarkAll();
     static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
     if (!skip_orig) {
       __imp__sub_82C77028(ctx, base);
@@ -175,7 +175,6 @@ REX_EXTERN(sub_82C76B98) {  // DrawIndexedVerticesUP
         timeshift::renderer::DrawIndexedUP(device, primitive, minimum, vertices, count, indices, format, data, stride);
         timeshift::renderer::ConsumeImmediatePending(device);
       }
-      sa2::renut::MarkAll();
       return;
     }
     UpScope scope;
@@ -183,7 +182,6 @@ REX_EXTERN(sub_82C76B98) {  // DrawIndexedVerticesUP
     if (scope.result.succeeded) {
       timeshift::renderer::DrawIndexedUP(device, primitive, minimum, vertices, count, indices, format, data, stride);
     }
-    sa2::renut::MarkAll();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_82C76B98 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
@@ -363,5 +361,113 @@ REX_EXTERN(sub_821CFDE8) {  // Resolve
     std::fprintf(stderr, "[draw] sub_821CFDE8 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
     ctx.r3.u64 = 0x80004005u;
+  }
+}
+
+namespace {
+
+constexpr std::array<sa2::renut::ChunkBits, 16> MakeJc2StreamMarksTable() {
+  std::array<sa2::renut::ChunkBits, 16> t{};
+  for (uint32_t i = 0; i < 16u; ++i) {
+    t[i] = sa2::renut::MarkBits(0x6F0u + (17u - i) * 8u, 8u) |
+           sa2::renut::MarkBits(12636u + i * 4u, 4u) |
+           sa2::renut::MarkBits(12704u + i, 1u);
+  }
+  return t;
+}
+
+constexpr std::array<sa2::renut::ChunkBits, 26> MakeJc2TexMarksTable() {
+  std::array<sa2::renut::ChunkBits, 26> t{};
+  for (uint32_t i = 0; i < 26u; ++i) {
+    t[i] = sa2::renut::MarkBits(0x480u + i * 24u, 24u) |
+           sa2::renut::MarkBits(12720u + i * 4u, 4u);
+  }
+  return t;
+}
+
+inline constexpr auto kJc2StreamMarks = MakeJc2StreamMarksTable();
+inline constexpr auto kJc2TexMarks = MakeJc2TexMarksTable();
+
+constexpr sa2::renut::ChunkBits kJc2BitsVertexDecl = sa2::renut::MarkBits(11992u, 4u);
+constexpr sa2::renut::ChunkBits kJc2BitsIndices = sa2::renut::MarkBits(12612u, 4u);
+constexpr sa2::renut::ChunkBits kJc2BitsViewport =
+    sa2::renut::MarkBits(12824u, 28u) | sa2::renut::MarkBits(0x2880u, 256u);
+constexpr sa2::renut::ChunkBits kJc2BitsScissor =
+    sa2::renut::MarkBits(12852u, 16u) | sa2::renut::MarkBits(0x2880u, 256u) |
+    sa2::renut::MarkBits(10684u, 4u);
+constexpr sa2::renut::ChunkBits kJc2BitsPixelShader = sa2::renut::MarkBits(12868u, 4u);
+constexpr sa2::renut::ChunkBits kJc2BitsVertexShader = sa2::renut::MarkBits(12872u, 4u);
+
+template <sa2::renut::ChunkBits Bits>
+inline void ForwardAndMarkFixed(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
+  const uint32_t device = ctx.r3.u32;
+  fn(ctx, base);
+  sa2::renut::MarkFixed<Bits.w[0], Bits.w[1]>(device);
+}
+
+inline void ForwardAndMarkAll(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
+  const uint32_t device = ctx.r3.u32;
+  fn(ctx, base);
+  if (device == sa2::renut::MarkedDevice()) {
+    sa2::renut::MarkAll();
+  }
+}
+
+}  // namespace
+
+#define JC2_MARK_FIXED_HOOK(addr, bits) \
+  REX_EXTERN(__imp__##addr);            \
+  REX_EXTERN(addr) { ForwardAndMarkFixed<bits>(__imp__##addr, ctx, base); }
+
+#define JC2_MARK_ALL_HOOK(addr) \
+  REX_EXTERN(__imp__##addr);    \
+  REX_EXTERN(addr) { ForwardAndMarkAll(__imp__##addr, ctx, base); }
+
+// SetVertexDeclaration (0x821C4E50): 5-insn leaf storing decl + m_Pending[2] bit 19.
+REX_EXTERN(sub_821C4E50) {
+  const uint32_t device = ctx.r3.u32;
+  const uint32_t be_decl = __builtin_bswap32(ctx.r4.u32);
+  std::memcpy(base + device + 11992u, &be_decl, sizeof(be_decl));
+  uint64_t pending2_be = 0;
+  std::memcpy(&pending2_be, base + device + 16u, sizeof(pending2_be));
+  pending2_be |= __builtin_bswap64(0x80000ull);
+  std::memcpy(base + device + 16u, &pending2_be, sizeof(pending2_be));
+  sa2::renut::MarkFixed<kJc2BitsVertexDecl.w[0], kJc2BitsVertexDecl.w[1]>(device);
+}
+
+JC2_MARK_FIXED_HOOK(sub_821BF328, kJc2BitsIndices)      // SetIndices
+JC2_MARK_FIXED_HOOK(sub_821C4A78, kJc2BitsPixelShader)  // SetPixelShader
+JC2_MARK_FIXED_HOOK(sub_821C4C80, kJc2BitsVertexShader) // SetVertexShader
+JC2_MARK_FIXED_HOOK(sub_821BF730, kJc2BitsViewport)     // SetViewport
+JC2_MARK_FIXED_HOOK(sub_821BFA38, kJc2BitsScissor)      // SetScissorRect
+
+JC2_MARK_ALL_HOOK(sub_821C00F0)  // SetRenderTargets
+JC2_MARK_ALL_HOOK(sub_821BFE18)  // SetDepthStencilSurface
+JC2_MARK_ALL_HOOK(sub_821BDB10)  // SetRenderTarget helper
+JC2_MARK_ALL_HOOK(sub_821BD570)  // SetDepthStencil helper
+
+// SetStreamSource(device, stream, vb, offset, stride)
+REX_EXTERN(__imp__sub_821BF208);
+REX_EXTERN(sub_821BF208) {
+  const uint32_t device = ctx.r3.u32;
+  const uint32_t stream = ctx.r4.u32;
+  __imp__sub_821BF208(ctx, base);
+  if (stream < kJc2StreamMarks.size()) {
+    sa2::renut::Mark(device, kJc2StreamMarks[stream]);
+  } else if (device == sa2::renut::MarkedDevice()) {
+    sa2::renut::MarkAll();
+  }
+}
+
+// SetTexture(device, sampler, tex)
+REX_EXTERN(__imp__sub_821C2838);
+REX_EXTERN(sub_821C2838) {
+  const uint32_t device = ctx.r3.u32;
+  const uint32_t sampler = ctx.r4.u32;
+  __imp__sub_821C2838(ctx, base);
+  if (sampler < kJc2TexMarks.size()) {
+    sa2::renut::Mark(device, kJc2TexMarks[sampler]);
+  } else if (device == sa2::renut::MarkedDevice()) {
+    sa2::renut::MarkAll();
   }
 }

@@ -57,6 +57,12 @@ REXCVAR_DEFINE_BOOL(jc2_alpha_spec, true, "JC2/Renderer",
                     "Enable alpha test specialization constants");
 REXCVAR_DEFINE_INT32(jc2_output_gamma_pct, 72, "JC2/Renderer",
                      "Output gamma exponent in percent (100=1.0 passthrough, 72=0.72 brighter)");
+REXCVAR_DEFINE_BOOL(jc2_resolve_skip, true, "JC2/Renderer",
+                    "Skip unchanged resolves");
+REXCVAR_DEFINE_BOOL(jc2_depth_handover, true, "JC2/Renderer",
+                    "Enable direct depth handover");
+REXCVAR_DEFINE_BOOL(jc2_depth_only, true, "JC2/Renderer",
+                    "Enable depth-only pass optimization");
 
 extern "C" const bool g_banjo_store_cards = false;
 
@@ -106,6 +112,9 @@ void LatchTuning() {
   g_latched.diag_gpu_shaders = REXCVAR_GET(banjo_renut_diag_gpu_shaders);
   g_latched.draw_resolves = REXCVAR_GET(jc2_draw_resolves);
   g_latched.alpha_spec = REXCVAR_GET(jc2_alpha_spec);
+  g_latched.resolve_skip = REXCVAR_GET(jc2_resolve_skip);
+  g_latched.depth_handover = REXCVAR_GET(jc2_depth_handover);
+  g_latched.depth_only = REXCVAR_GET(jc2_depth_only);
   g_latched_ready.store(true, std::memory_order_release);
 }
 

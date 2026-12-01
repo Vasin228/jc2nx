@@ -53,6 +53,7 @@ REXCVAR_DECLARE(bool, renut_skip_shadows);
 #include "renut_engine/gpu/render/vertex_format.h"
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "jc2_memexport_tex.h"
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // banjo-nx (2026-10-17): Deko3DBindMemExport
 #endif
@@ -3506,6 +3507,7 @@ struct PendingExport {
   // Its window in the slot's export buffer, and its copy in the slot's
   // readback buffer (the same offset in both).
   uint64_t offset = 0;
+  uint64_t seq = 0;
 };
 // The exports a slot's lists made. They reach guest memory once the slot's
 // fence is waited (detail::CompleteMemExportsLocked), a frame later; until
@@ -3516,6 +3518,7 @@ struct SlotExports {
   uint64_t used = 0;
 };
 SlotExports g_exports[kFramesInFlight];
+uint64_t g_export_seq = 1;
 uint64_t g_memexport_high_water = 8u << 20;
 constexpr uint64_t kMaxMemExportCapacity = 32u << 20;
 
@@ -3604,8 +3607,8 @@ u32 PendingExportSlots(u32 address, u32 size) {
 
 // The pending export window holding the newest data of all of [base, base +
 // size) (physical): the newest pending export overlapping it, if it covers it
-// whole. Its slot and the offset of 'base' in that slot's export buffer.
-bool FindExportWindow(u32 base, u32 size, u32 &slot, uint64_t &offset) {
+// whole. Its slot, offset of 'base', and monotonic export sequence.
+bool FindExportWindowWithSeq(u32 base, u32 size, u32 &slot, uint64_t &offset, uint64_t &seq) {
   const auto &s = State();
   // Oldest slot first, and a slot's exports in the order they were drawn.
   const PendingExport *newest = nullptr;
@@ -3623,7 +3626,118 @@ bool FindExportWindow(u32 base, u32 size, u32 &slot, uint64_t &offset) {
     return false;
   slot = newest_slot;
   offset = newest->offset + (base - newest->base);
+  seq = newest->seq;
   return true;
+}
+
+bool FindExportWindow(u32 base, u32 size, u32 &slot, uint64_t &offset) {
+  uint64_t seq = 0;
+  return FindExportWindowWithSeq(base, size, slot, offset, seq);
+}
+
+bool CollectExportRangePieces(u32 base, u32 size, std::vector<TextureExportPiece> &pieces_out,
+                              bool &fully_covered_out, uint64_t &max_seq_out) {
+  pieces_out.clear();
+  fully_covered_out = false;
+  max_seq_out = 0;
+  if (!size || !AnyPendingExports() || !ExportGranulesTouched(base, size))
+    return false;
+  const auto &s = State();
+  const u32 range_begin = base, range_end = base + size;
+  static std::vector<std::pair<u32, u32>> covered;
+  static std::vector<std::pair<u32, u32>> parts;
+  covered.clear();
+  uint64_t covered_bytes = 0;
+  // Newest first: current slot's latest draw, back to the oldest slot's first.
+  for (u32 k = kFramesInFlight; k >= 1; --k) {
+    const u32 at = (s.frame + k) % kFramesInFlight;
+    if (!s.memexport_buffer[at])
+      continue;
+    const auto &pending = g_exports[at].pending;
+    for (auto p = pending.rbegin(); p != pending.rend(); ++p) {
+      const u32 begin = std::max(p->base, range_begin);
+      const u32 end = std::min(p->base + p->size, range_end);
+      if (begin >= end)
+        continue;
+      parts.assign(1, {begin, end});
+      for (const auto &[cb, ce] : covered) {
+        for (size_t j = 0; j < parts.size();) {
+          const auto [pb, pe] = parts[j];
+          if (ce <= pb || pe <= cb) {
+            ++j;
+            continue;
+          }
+          parts.erase(parts.begin() + j);
+          if (pb < cb)
+            parts.insert(parts.begin() + j++, {pb, cb});
+          if (ce < pe)
+            parts.insert(parts.begin() + j++, {ce, pe});
+        }
+      }
+      for (const auto &[pb, pe] : parts) {
+        const u32 len = pe - pb;
+        pieces_out.push_back(
+            {at, pb - range_begin, p->offset + (pb - p->base), len, p->seq});
+        covered_bytes += len;
+        if (p->seq > max_seq_out)
+          max_seq_out = p->seq;
+      }
+      covered.push_back({begin, end});
+    }
+  }
+  if (pieces_out.empty())
+    return false;
+  std::sort(pieces_out.begin(), pieces_out.end(),
+            [](const TextureExportPiece &a, const TextureExportPiece &b) {
+              return a.target_offset < b.target_offset;
+            });
+  fully_covered_out = (covered_bytes == size);
+  return true;
+}
+
+bool IsRangeCoveredByPendingExports(u32 base, u32 size) {
+  if (!size)
+    return true;
+  if (!ExportGranulesTouched(base, size))
+    return false;
+  const auto &s = State();
+  static std::vector<std::pair<u32, u32>> parts;
+  parts.assign(1, {base, base + size});
+  for (u32 slot = 0; slot < kFramesInFlight; ++slot) {
+    if (!s.memexport_buffer[slot])
+      continue;
+    for (const PendingExport &p : g_exports[slot].pending) {
+      const u32 cb = p.base, ce = p.base + p.size;
+      for (size_t j = 0; j < parts.size();) {
+        const auto [pb, pe] = parts[j];
+        if (ce <= pb || pe <= cb) {
+          ++j;
+          continue;
+        }
+        parts.erase(parts.begin() + j);
+        if (pb < cb)
+          parts.insert(parts.begin() + j++, {pb, cb});
+        if (ce < pe)
+          parts.insert(parts.begin() + j++, {ce, pe});
+      }
+      if (parts.empty())
+        return true;
+    }
+  }
+  return false;
+}
+
+bool IsPendingExportSuperseded(const PendingExport &p, u32 owner_slot) {
+  const uint64_t p_end = uint64_t(p.base) + p.size;
+  for (u32 other = 0; other < kFramesInFlight; ++other) {
+    if (other == owner_slot)
+      continue;
+    for (const PendingExport &q : g_exports[other].pending) {
+      if (q.seq > p.seq && q.base <= p.base && uint64_t(q.base) + q.size >= p_end)
+        return true;
+    }
+  }
+  return false;
 }
 
 // Whether UploadVertexFetchData copies the buffer of fetch constant
@@ -3791,22 +3905,29 @@ ExportRead DrawNeedsExportFlush(const GuestDevice &device, const DrawCall &call,
   const u32 texture_mask =
       (vs.entry ? vs.entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
   for (u32 bits = texture_mask; bits; bits &= bits - 1) {
+    const u32 slot_idx = u32(std::countr_zero(bits));
+    const TextureFetch tf = DeviceTextureFetch(device.dev(), slot_idx);
     u32 pages[2], sizes[2];
-    TextureGuestExtent(DeviceTextureFetch(device.dev(), u32(std::countr_zero(bits))), pages, sizes);
+    TextureGuestExtent(tf, pages, sizes);
     for (u32 i = 0; i < 2; ++i) {
       if (!pages[i])
         continue;
       if (u32 found_slots = PendingExportSlots(pages[i] << 12, sizes[i])) {
         found_slots &= ~current;
         if (found_slots) {
+          static std::vector<TextureExportPiece> exp_pieces;
+          bool exp_full = false;
+          uint64_t exp_seq = 0;
+          if (i == 0 && CanGpuUpdateTextureFromExport(tf) &&
+              CollectExportRangePieces(pages[i] << 12, sizes[i], exp_pieces, exp_full, exp_seq)) {
+            continue;
+          }
           static uint32_t exp_tex_logged = 0;
           if (exp_tex_logged++ < 6) {
-            const u32 slot_idx = u32(std::countr_zero(bits));
-            const TextureFetch tf = DeviceTextureFetch(device.dev(), slot_idx);
             u32 tw = 0, th = 0, td = 0;
             tf.Size(tw, th, td);
-            RGPU_INFO("[exp_tex] slot={} base={:08X} size={} {}x{}x{} fmt={} tiled={} endian={} signs=({},{},{},{})",
-                      slot_idx, pages[i] << 12, sizes[i], tw, th, td, u32(tf.Format()),
+            RGPU_INFO("[exp_tex] slot={} i={} base={:08X} size={} {}x{}x{} fmt={} tiled={} endian={} signs=({},{},{},{})",
+                      slot_idx, i, pages[i] << 12, sizes[i], tw, th, td, u32(tf.Format()),
                       tf.Tiled() ? 1 : 0, tf.Endian(),
                       u32(tf.Sign(0)), u32(tf.Sign(1)), u32(tf.Sign(2)), u32(tf.Sign(3)));
           }
@@ -4025,23 +4146,35 @@ bool PrepareMemExportLocked(VideoState &s, const MemExportStream *streams, u32 c
                                "renut memexport readback")) {
     return false;
   }
-  plume::RenderCommandList *cmd = s.command_list;
-  cmd->barriers(plume::RenderBarrierStage::COPY,
-                plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
+  bool covered[kMaxMemExportStreams] = {};
+  bool any_cpu_seed = false;
   for (u32 i = 0; i < count; ++i) {
-    UploadAllocation seed = Video::UploadsLocked().Allocate(streams[i].size, 256);
-    const u8 *guest = GuestPhysicalPtr<const u8>(streams[i].base);
-    if (!seed || !guest)
-      return false;
-    std::memcpy(seed.cpu, guest, streams[i].size);
-    cmd->copyBufferRegion(plume::RenderBufferReference(buffer, offsets[i]), seed.ref,
-                          streams[i].size);
+    covered[i] = IsRangeCoveredByPendingExports(streams[i].base, streams[i].size);
+    any_cpu_seed |= !covered[i];
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  if (any_cpu_seed) {
+    cmd->barriers(plume::RenderBarrierStage::COPY,
+                  plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
+  }
+  for (u32 i = 0; i < count; ++i) {
+    if (!covered[i]) {
+      UploadAllocation seed = Video::UploadsLocked().Allocate(streams[i].size, 256);
+      const u8 *guest = GuestPhysicalPtr<const u8>(streams[i].base);
+      if (!seed || !guest)
+        return false;
+      std::memcpy(seed.cpu, guest, streams[i].size);
+      cmd->copyBufferRegion(plume::RenderBufferReference(buffer, offsets[i]), seed.ref,
+                            streams[i].size);
+    }
     sc.memexport_streams[i][0] = streams[i].base;
     sc.memexport_streams[i][1] = streams[i].size;
     sc.memexport_streams[i][2] = offsets[i];
   }
-  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
-                plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
+  if (any_cpu_seed) {
+    cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                  plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
+  }
   return SeedFromPendingExportsLocked(s, buffer, streams, count, offsets);
 }
 
@@ -4058,10 +4191,11 @@ void FinishMemExportLocked(VideoState &s, const MemExportStream *streams, u32 co
   for (u32 i = 0; i < count; ++i) {
     cmd->copyBufferRegion(plume::RenderBufferReference(readback, offsets[i]),
                           plume::RenderBufferReference(buffer, offsets[i]), streams[i].size);
-    slot.pending.push_back({streams[i].base, streams[i].size, offsets[i]});
+    slot.pending.push_back({streams[i].base, streams[i].size, offsets[i], ++g_export_seq});
     MarkExportGranules(streams[i].base, streams[i].size);
     slot.used = offsets[i] + ((streams[i].size + 255u) & ~255u);
   }
+  ++g_texture_epoch;
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
 }
@@ -5381,21 +5515,32 @@ void CompleteMemExportsLocked(uint32_t slot) {
   SlotExports &exports = g_exports[slot];
   if (exports.pending.empty())
     return;
-  LocalProfScope erb_prof(timeshift::telemetry::g_prof_export_rb_ticks);
-  auto &s = State();
-  plume::RenderBuffer *readback = s.memexport_readback[slot].get();
-  const plume::RenderRange map_range(0, exports.used);
-  if (const auto *data = readback ? static_cast<const u8 *>(readback->map(0, &map_range)) : nullptr) {
-    for (const PendingExport &p : exports.pending) {
-      if (u8 *guest = GuestPhysicalPtr<u8>(p.base)) {
-        std::memcpy(guest, data + p.offset, p.size);
-        // banjo-nx: the store cards (sa2-nx: SA2's generated code marks them too since 2026-10-20).
-#if !defined(TIMESHIFT_RECOMP)
-        rex::memory::MarkStoreCardsAt(StoreCards(), 0xA0000000u + (p.base & 0x1FFFFFFFu), p.size);
-#endif  // TimeShift's generated stores do not implement this SDK extension.
-      }
+  bool any_needed = false;
+  for (const PendingExport &p : exports.pending) {
+    if (!IsPendingExportSuperseded(p, slot)) {
+      any_needed = true;
+      break;
     }
-    readback->unmap();
+  }
+  if (any_needed) {
+    LocalProfScope erb_prof(timeshift::telemetry::g_prof_export_rb_ticks);
+    auto &s = State();
+    plume::RenderBuffer *readback = s.memexport_readback[slot].get();
+    const plume::RenderRange map_range(0, exports.used);
+    if (const auto *data = readback ? static_cast<const u8 *>(readback->map(0, &map_range)) : nullptr) {
+      for (const PendingExport &p : exports.pending) {
+        if (IsPendingExportSuperseded(p, slot))
+          continue;
+        if (u8 *guest = GuestPhysicalPtr<u8>(p.base)) {
+          std::memcpy(guest, data + p.offset, p.size);
+          // banjo-nx: the store cards (sa2-nx: SA2's generated code marks them too since 2026-10-20).
+#if !defined(TIMESHIFT_RECOMP)
+          rex::memory::MarkStoreCardsAt(StoreCards(), 0xA0000000u + (p.base & 0x1FFFFFFFu), p.size);
+#endif  // TimeShift's generated stores do not implement this SDK extension.
+        }
+      }
+      readback->unmap();
+    }
   }
   exports.pending.clear();
   exports.used = 0;
@@ -5406,6 +5551,24 @@ void CompleteMemExportsLocked(uint32_t slot) {
 }
 
 } // namespace detail
+
+bool FindTextureExportRange(uint32_t base, uint32_t size,
+                            std::vector<TextureExportPiece> &pieces_out,
+                            bool &fully_covered_out, uint64_t &max_seq_out) {
+  return CollectExportRangePieces(base, size, pieces_out, fully_covered_out, max_seq_out);
+}
+
+plume::RenderBuffer *GetMemExportBufferLocked(uint32_t slot) {
+  auto &s = State();
+  return slot < kFramesInFlight ? s.memexport_buffer[slot].get() : nullptr;
+}
+
+void InvalidateBoundAfterComputeLocked() {
+  g_bound.pipeline = nullptr;
+  g_bound.framebuffer = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+}
 
 void ForgetVertexDeclarationLocked(u32 declaration_va) {
   if (declaration_va == g_last_declaration_va) {

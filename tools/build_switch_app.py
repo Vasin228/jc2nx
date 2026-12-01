@@ -8,15 +8,18 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD_CORE = ROOT / 'build/core-switch'
-BUILD_APP = ROOT / 'build/app-switch'
+BUILD_ROOT = Path(os.environ.get('JC2_BUILD_ROOT', '').strip() or str(ROOT / 'build'))
+BUILD_CORE = BUILD_ROOT / 'core-switch'
+BUILD_APP = BUILD_ROOT / 'app-switch'
 BUILD_OBJ = BUILD_APP / 'obj'
+OUT_APP = ROOT / 'build/app-switch'
 
 DEVKITPRO = Path(os.environ.get('DEVKITPRO', '/opt/devkitpro'))
 os.environ['DEVKITPRO'] = str(DEVKITPRO)
@@ -30,9 +33,9 @@ DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
 APP_NACP = BUILD_APP / 'jc2.nacp'
 NRO_TITLE = 'Just Cause 2'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p024-cb-bright')[:15]
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p029-stage3')[:15]
 GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O2')
-MAX_WORKERS = int(os.environ.get('JC2_JOBS', '4'))
+MAX_WORKERS = int(os.environ.get('JC2_JOBS', '8'))
 
 REQUIRED_JC2_HOOKS = {
     # Lifecycle / ring
@@ -50,6 +53,12 @@ REQUIRED_JC2_HOOKS = {
     'sub_821B9518', 'sub_821B8418', 'sub_821B9CA0', 'sub_821C3168',
     # Callback & presentation
     'sub_821B9700', 'sub_821BAC58', 'sub_821BA828',
+    # Fast HLE CRT & constant setters
+    'sub_82998650', 'sub_82997CF0', 'sub_821C4780', 'sub_821C4858',
+    # Stage 2 D3D9 state setters + marks
+    'sub_821C4E50', 'sub_821BF328', 'sub_821BF208', 'sub_821C2838',
+    'sub_821C4A78', 'sub_821C4C80', 'sub_821BF730', 'sub_821BFA38',
+    'sub_821C00F0', 'sub_821BFE18', 'sub_821BDB10', 'sub_821BD570',
 }
 
 
@@ -142,7 +151,7 @@ def collect_cmake_objects() -> list[Path]:
         ('jc2_renut_tuning', 1),
         ('jc2_renut_resource_hooks', 4),
         ('jc2_renut_device_calls', 2),
-        ('jc2_renut_draw_hooks', 2),
+        ('jc2_renut_draw_hooks', 3),
         ('jc2_renut_tiling', 2),
         ('jc2_renut_sources', 2),
         ('jc2_renut_lifecycle', 4),
@@ -180,6 +189,7 @@ def build_common_flags(sdk_dir: Path, renut_up: Path, gen_inc: Path) -> list[str
         '-march=armv8-a+crc+crypto', '-mtune=cortex-a57', '-mtp=soft',
         '-ftls-model=local-exec', '-ffunction-sections', '-fdata-sections',
         '-D__SWITCH__', '-DNDEBUG', '-std=gnu++23', '-fPIE',
+        '-fno-math-errno', '-fno-trapping-math', '-ffp-contract=fast',
         '-DFMT_HEADER_ONLY', '-DNX',
         '-DRENUT_RECOMP', '-DTIMESHIFT_RECOMP',
         '-DTIMESHIFT_DEV_BUILD=0', '-DTIMESHIFT_DETAILED_TELEMETRY=0',
@@ -298,8 +308,15 @@ def detect_wrap_flags(archives_and_objs: list[Path]) -> list[str]:
                 parts = line.split()
                 if parts:
                     defined.add(parts[-1])
+    wrap_candidates = (
+        'nvGpuChannelKickoff', 'nvioctlChannel_SubmitGpfifo',
+        '__imp__NtCreateEvent', '__imp__NtSetEvent', '__imp__NtClearEvent',
+        '__imp__NtCreateSemaphore', '__imp__NtReleaseSemaphore',
+        '__imp__NtWaitForSingleObjectEx', '__imp__NtWaitForMultipleObjectsEx',
+        '__imp__NtClose',
+    )
     wraps = []
-    for sym in ('nvGpuChannelKickoff', 'nvioctlChannel_SubmitGpfifo'):
+    for sym in wrap_candidates:
         if f'__wrap_{sym}' in defined:
             wraps.append(f'-Wl,--wrap={sym}')
     return wraps
@@ -368,7 +385,8 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
     nro_path = BUILD_APP / 'jc2.nro'
 
     plume_a = BUILD_CORE / 'plume/libplume.a'
-    wrap_flags = detect_wrap_flags([plume_a, *extra_objs])
+    fast_hooks_objs = [p for p in objects if 'fast_hooks' in p.name]
+    wrap_flags = detect_wrap_flags([plume_a, *extra_objs, *fast_hooks_objs])
 
     link_cmd = [
         str(AARCH64_CXX),
@@ -431,7 +449,17 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
 
     audit_elf(elf_path, map_path)
 
-    for p in (elf_path, nro_path):
+    if OUT_APP.resolve() != BUILD_APP.resolve():
+        OUT_APP.mkdir(parents=True, exist_ok=True)
+        out_elf = OUT_APP / 'jc2.elf'
+        out_nro = OUT_APP / 'jc2.nro'
+        shutil.copy2(elf_path, out_elf)
+        shutil.copy2(nro_path, out_nro)
+        artifacts = (out_elf, out_nro)
+    else:
+        artifacts = (elf_path, nro_path)
+
+    for p in artifacts:
         st = p.stat()
         ts = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st.st_mtime))
         print(f'ARTIFACT {p.name}: LastWriteTime={ts} | Size={st.st_size} bytes | SHA256={sha256_file(p).upper()}')
