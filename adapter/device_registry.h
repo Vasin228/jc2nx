@@ -99,8 +99,13 @@ class DeviceRegistry {
   std::mutex mutex_;
   std::vector<std::pair<uint32_t, std::shared_ptr<Entry>>> entries_;
   std::vector<std::shared_ptr<Entry>> retired_pins_;
-  std::atomic<uint32_t> fast_addr_{0};
-  std::atomic<Entry*> fast_entry_{nullptr};
+  static constexpr size_t kFastSlots = 16;
+  std::atomic<uint32_t> fast_addrs_[kFastSlots]{};
+  std::atomic<Entry*> fast_entries_[kFastSlots]{};
+  std::atomic<uint32_t> fast_count_{0};
+  std::atomic<bool> fast_overflow_{false};
+  Entry* FindFast(uint32_t device, bool& exact) const noexcept;
+  void RebuildFastTableLocked() noexcept;
   std::shared_ptr<Entry> Find(uint32_t device);
   bool Bind(const std::shared_ptr<Entry>& entry, uint32_t device);
   bool Retire(PPCContext& context, uint8_t* base, const std::shared_ptr<Entry>& entry,

@@ -58,6 +58,18 @@ void DrawIndexed(uint32_t device, uint32_t primitive, int32_t base, uint32_t sta
   call.base_vertex = base;
   call.start_index = start;
   call.count = count;
+  if (const auto* dev = GuestPtr<const u8>(device)) {
+    const u32 ib_va = u32(*reinterpret_cast<const be_u32*>(dev + d3d::kDeviceOffsetIndexBuffer));
+    if (const auto* ib = GuestPtr<const d3d::IndexBuffer>(ib_va)) {
+      const u32 common = u32(ib->resource.Common);
+      if ((common & d3d::kCommonTypeMask) == u32(d3d::ResourceType::IndexBuffer)) {
+        call.has_ib = true;
+        call.ib_common = common;
+        call.ib_address = u32(ib->Address);
+        call.ib_size = u32(ib->Size);
+      }
+    }
+  }
   if (IsRecordingCommandBuffer(device)) RecordDraw(device, call, 0, 0);
   else QueueDraw(device, call, 0, 0);
 }

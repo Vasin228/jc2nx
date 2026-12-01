@@ -45,6 +45,18 @@ REXCVAR_DEFINE_STRING(renut_force_level, "", "JC2/Renderer",
                       "Unused level override");
 REXCVAR_DEFINE_BOOL(renut_audio_reverb, false, "JC2/Audio",
                     "Audio reverb toggle");
+REXCVAR_DEFINE_BOOL(jc2_srgb_textures, false, "JC2/Renderer",
+                    "Enable sRGB texture views for Gamma-signed textures");
+REXCVAR_DEFINE_INT32(jc2_srgb_textures_mode, 0, "JC2/Renderer",
+                     "sRGB texture mode (0=off, 1=all, 2=tiled_non_rt, 3=bc_non_rt)");
+REXCVAR_DEFINE_BOOL(jc2_srgb_rt, false, "JC2/Renderer",
+                    "Enable sRGB render targets for Fmt8_8_8_8_Gamma");
+REXCVAR_DEFINE_BOOL(jc2_draw_resolves, false, "JC2/Renderer",
+                    "Draw color resolves instead of copying on Deko3D");
+REXCVAR_DEFINE_BOOL(jc2_alpha_spec, true, "JC2/Renderer",
+                    "Enable alpha test specialization constants");
+REXCVAR_DEFINE_INT32(jc2_output_gamma_pct, 72, "JC2/Renderer",
+                     "Output gamma exponent in percent (100=1.0 passthrough, 72=0.72 brighter)");
 
 extern "C" const bool g_banjo_store_cards = false;
 
@@ -57,7 +69,7 @@ namespace banjo::renut_gpu {
 Latched g_latched = []() {
   Latched l;
   l.half_pixel_offset = true;
-  l.depth24 = false;
+  l.depth24 = true;
   l.keep_gpu_written = true;
   l.depth_words_stencil = false;
   l.depth_words_view = true;
@@ -71,6 +83,7 @@ Latched g_latched = []() {
   l.cpu_memos = true;
   l.pipeline_memo = true;
   l.push_constants = true;
+  l.kick_submit = true;
   l.shared_dedupe = true;
   l.neon_swap = true;
   l.capture_pool = true;
@@ -78,19 +91,21 @@ Latched g_latched = []() {
   l.push_point_only = true;
   l.depth_only = true;
   l.output_trim = false;
-  l.alpha_spec = false;
+  l.alpha_spec = true;
   l.tess_spec = true;
   l.ring_cleaner = true;
   return l;
 }();
 
-std::atomic<bool> g_latched_ready{true};
+std::atomic<bool> g_latched_ready{false};
 std::atomic<int> g_ab_off{0};
 bool g_pmull_hash = false;
 std::atomic<bool> g_trace_frame{false};
 
 void LatchTuning() {
   g_latched.diag_gpu_shaders = REXCVAR_GET(banjo_renut_diag_gpu_shaders);
+  g_latched.draw_resolves = REXCVAR_GET(jc2_draw_resolves);
+  g_latched.alpha_spec = REXCVAR_GET(jc2_alpha_spec);
   g_latched_ready.store(true, std::memory_order_release);
 }
 
@@ -190,17 +205,17 @@ bool Deko3DTiledCacheOn() {
   return on;
 }
 
-// Match deko3d_shaders_f0.bin (unmodified GLSL, uamFlags=0).
-bool Deko3DVsOutputsOn() { return false; }
+// Match deko3d_shaders_f0.bin compiled with deko3d_glsl_opt.py passes and uamFlags=0.
+bool Deko3DVsOutputsOn() { return true; }
 bool Deko3DUamPrmtOn() { return false; }
-bool EarlyHoistOn() { return false; }
-uint32_t TxqMode() { return 0; }
+bool EarlyHoistOn() { return true; }
+uint32_t TxqMode() { return 1; }
 bool StallPresentOn() { return false; }
-bool EarlyZOn() { return false; }
-bool Gpr32On() { return false; }
-bool LightBranchOn() { return false; }
+bool EarlyZOn() { return true; }
+bool Gpr32On() { return true; }
+bool LightBranchOn() { return true; }
 bool SkinOnceOn() { return false; }
-bool EagerKicksOn() { return false; }
+bool EagerKicksOn() { return true; }
 void CountSkinOnce(uint32_t) {}
 void CountExpAdjust(int) {}
 void CountSkinMiss(uint32_t) {}
@@ -251,7 +266,11 @@ void BeforeDeviceCreated() {
 void OnDeviceCreated(plume::RenderDevice*) {}
 void BeforeDeviceDestroyed() {}
 void StatsGameFrame() {}
-void StatsRenderThreadFrame(double) {}
+void StatsRenderThreadFrame(double busy_ms) {
+  timeshift::telemetry::g_prof_rt_frames.fetch_add(1, std::memory_order_relaxed);
+  timeshift::telemetry::g_prof_rt_busy_us.fetch_add(
+      static_cast<uint64_t>(std::max(0.0, busy_ms) * 1000.0), std::memory_order_relaxed);
+}
 void StatsGpuFrame(double) {}
 void CountDepthOnly() {}
 void CountLateStale(uint64_t) {}
@@ -273,6 +292,25 @@ void QueueKickFlush() {}
 
 namespace renut::gpu {
 uint32_t GuestScreenWidth() { return 1280; }
+int Jc2SrgbTexturesMode() {
+  static const int mode = []() {
+    const int m = REXCVAR_GET(jc2_srgb_textures_mode);
+    return m != 0 ? m : (REXCVAR_GET(jc2_srgb_textures) ? 1 : 0);
+  }();
+  return mode;
+}
+bool Jc2SrgbTexturesOn() { return Jc2SrgbTexturesMode() != 0; }
+bool Jc2SrgbRtOn() {
+  static const bool on = REXCVAR_GET(jc2_srgb_rt);
+  return on;
+}
+float Jc2OutputGamma() {
+  static const float g = []() {
+    const int pct = REXCVAR_GET(jc2_output_gamma_pct);
+    return (pct > 10 && pct <= 300 && pct != 100) ? float(pct) * 0.01f : 0.0f;
+  }();
+  return g;
+}
 }  // namespace renut::gpu
 
 namespace renut::frame_stats {
@@ -283,7 +321,7 @@ void OnGpuFrame(double ms) {
         static_cast<uint32_t>(ms * 10.0 + 0.5), std::memory_order_relaxed);
   }
 }
-void OnRenderThreadFrame(double) {}
+void OnRenderThreadFrame(double busy_ms) { banjo::renut_gpu::StatsRenderThreadFrame(busy_ms); }
 void OnGameThreadWait(double) {}
 }  // namespace renut::frame_stats
 

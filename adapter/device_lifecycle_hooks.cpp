@@ -8,6 +8,7 @@ REX_EXTERN(__imp__sub_821B9DC8);  // ReleaseDevice
 REX_EXTERN(__imp__sub_821B8F38);  // AllocateInlineData
 REX_EXTERN(__imp__sub_821B93E0);  // KickOff
 REX_EXTERN(__imp__sub_821B9610);  // BeginRingBig
+REX_EXTERN(__imp__sub_821B9758);  // SetRingBufferParameters
 
 namespace {
 bool Owned(uint32_t device) {
@@ -80,5 +81,23 @@ REX_EXTERN(sub_821B9610) {
     std::fprintf(stderr, "[device] sub_821B9610 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
     ctx.r3.u64 = 0;
+  }
+}
+
+REX_EXTERN(sub_821B9758) {
+  try {
+    if (Owned(ctx.r3.u32)) {
+      std::fprintf(stderr,
+                   "[device] sub_821B9758 (SetRingBufferParameters) preserved owned ring: dev=0x%08X, params=0x%08X\n",
+                   ctx.r3.u32, ctx.r4.u32);
+      std::fflush(stderr);
+      ctx.r3.u64 = 0;  // S_OK
+    } else {
+      __imp__sub_821B9758(ctx, base);
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[device] sub_821B9758 EXCEPTION: %s\n", e.what());
+    std::fflush(stderr);
+    ctx.r3.u64 = 0x80004005u;
   }
 }

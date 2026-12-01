@@ -41,6 +41,45 @@ bool HasResources(std::span<const uint8_t> p, bool include_cpu_helper = true) {
 }
 }  // namespace
 
+DeviceRegistry::Entry* DeviceRegistry::FindFast(uint32_t device, bool& exact) const noexcept {
+  const uint32_t n = std::min<uint32_t>(fast_count_.load(std::memory_order_acquire), kFastSlots);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (fast_addrs_[i].load(std::memory_order_acquire) == device) {
+      if (Entry* e = fast_entries_[i].load(std::memory_order_acquire)) {
+        exact = true;
+        return e;
+      }
+    }
+  }
+  exact = !fast_overflow_.load(std::memory_order_acquire);
+  return nullptr;
+}
+
+void DeviceRegistry::RebuildFastTableLocked() noexcept {
+  fast_overflow_.store(true, std::memory_order_release);
+  if (entries_.size() > kFastSlots) {
+    fast_count_.store(0, std::memory_order_release);
+    for (size_t i = 0; i < kFastSlots; ++i) {
+      fast_addrs_[i].store(0, std::memory_order_release);
+      fast_entries_[i].store(nullptr, std::memory_order_release);
+    }
+    return;
+  }
+  for (size_t i = 0; i < kFastSlots; ++i) {
+    fast_addrs_[i].store(0, std::memory_order_release);
+  }
+  const size_t n = entries_.size();
+  for (size_t i = 0; i < n; ++i) {
+    fast_entries_[i].store(entries_[i].second.get(), std::memory_order_release);
+    fast_addrs_[i].store(entries_[i].first, std::memory_order_release);
+  }
+  for (size_t i = n; i < kFastSlots; ++i) {
+    fast_entries_[i].store(nullptr, std::memory_order_release);
+  }
+  fast_count_.store(uint32_t(n), std::memory_order_release);
+  fast_overflow_.store(false, std::memory_order_release);
+}
+
 std::shared_ptr<DeviceRegistry::Entry> DeviceRegistry::Find(uint32_t device) {
   std::lock_guard lock(mutex_);
   for (const auto& [addr, e] : entries_)
@@ -48,7 +87,12 @@ std::shared_ptr<DeviceRegistry::Entry> DeviceRegistry::Find(uint32_t device) {
   return nullptr;
 }
 
-bool DeviceRegistry::Contains(uint32_t device) { return bool(Find(device)); }
+bool DeviceRegistry::Contains(uint32_t device) {
+  bool exact = false;
+  if (FindFast(device, exact)) return true;
+  if (exact) return false;
+  return bool(Find(device));
+}
 
 DeviceRegistry::Lease DeviceRegistry::Acquire(uint32_t device, bool continuation) {
   bool owned = false;
@@ -56,15 +100,20 @@ DeviceRegistry::Lease DeviceRegistry::Acquire(uint32_t device, bool continuation
 }
 
 DeviceRegistry::Lease DeviceRegistry::AcquireIfOwned(uint32_t device, bool continuation, bool& owned) {
-  if (!continuation && fast_addr_.load(std::memory_order_acquire) == device) {
-    if (Entry* fe = fast_entry_.load(std::memory_order_acquire)) {
-      std::unique_lock<std::recursive_mutex> lk(fe->serial);
-      if (fe->address == device && fe->phase == Phase::Active) {
-        ++fe->leases;
-        owned = true;
-        return Lease(fe, std::move(lk), true);
-      }
+  bool exact = false;
+  if (Entry* fe = FindFast(device, exact)) {
+    std::unique_lock<std::recursive_mutex> lk(fe->serial);
+    if (fe->address == device &&
+        (fe->phase == Phase::Active ||
+         (continuation && fe->leases &&
+          (fe->phase == Phase::Quarantined || (fe->phase == Phase::Closing && fe->retire_continuations))))) {
+      ++fe->leases;
+      owned = true;
+      return Lease(fe, std::move(lk), true);
     }
+  } else if (exact) {
+    owned = false;
+    return {};
   }
   auto p = Find(device);
   owned = bool(p);
@@ -89,16 +138,11 @@ bool DeviceRegistry::Bind(const std::shared_ptr<Entry>& e, uint32_t device) {
   for (const auto& [addr, _] : entries_)
     if (addr == device) throw std::logic_error("duplicate live device address");
   entries_.emplace_back(device, e);
-  if (entries_.size() != 1) {
-    fast_addr_.store(0, std::memory_order_release);
-    fast_entry_.store(nullptr, std::memory_order_release);
-  }
+  RebuildFastTableLocked();
   return true;
 }
 
 void DeviceRegistry::Erase(const std::shared_ptr<Entry>& e) {
-  fast_addr_.store(0, std::memory_order_release);
-  fast_entry_.store(nullptr, std::memory_order_release);
   std::lock_guard lock(mutex_);
   for (auto it = entries_.begin(); it != entries_.end(); ++it) {
     if (it->first == e->address) {
@@ -106,14 +150,21 @@ void DeviceRegistry::Erase(const std::shared_ptr<Entry>& e) {
       break;
     }
   }
+  RebuildFastTableLocked();
   retired_pins_.push_back(e);
   e->phase = Phase::Retired;
 }
 
 bool DeviceRegistry::Retire(PPCContext& context, uint8_t* base, const std::shared_ptr<Entry>& e,
                             std::chrono::milliseconds budget) {
-  fast_addr_.store(0, std::memory_order_release);
-  fast_entry_.store(nullptr, std::memory_order_release);
+  {
+    std::lock_guard lock(mutex_);
+    for (size_t i = 0; i < kFastSlots; ++i) {
+      if (fast_entries_[i].load(std::memory_order_relaxed) == e.get()) {
+        fast_addrs_[i].store(0, std::memory_order_release);
+      }
+    }
+  }
   auto device = runtime_.Map(e->address, kDeviceBytes);
   if (device.size() != kDeviceBytes) throw std::logic_error("retiring device disappeared");
   e->phase = Phase::Closing;
@@ -215,13 +266,6 @@ uint32_t DeviceRegistry::Create(PPCContext& context, uint8_t* base) {
     if (e->phase != Phase::Creating || e->address != result.device)
       throw std::logic_error("device bootstrap did not bind ownership");
     e->phase = Phase::Active;
-    {
-      std::lock_guard lock(mutex_);
-      if (entries_.size() == 1 && entries_[0].second == e) {
-        fast_entry_.store(e.get(), std::memory_order_release);
-        fast_addr_.store(e->address, std::memory_order_release);
-      }
-    }
     runtime_.DeviceActivated(e->address, e->title);
   }
   return result.hresult;

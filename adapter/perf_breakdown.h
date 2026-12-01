@@ -74,6 +74,39 @@ inline std::atomic<uint32_t> g_hud_min_fps_x10{0};
 inline std::atomic<uint32_t> g_hud_frame_ms_x10{0};
 inline std::atomic<uint32_t> g_hud_gpu_ms_x10{0};
 inline std::atomic<uint32_t> g_hud_draws{0};
+inline std::atomic<uint64_t> g_diag_beg_cb{0};
+inline std::atomic<uint64_t> g_diag_end_cb{0};
+inline std::atomic<uint64_t> g_diag_run_cb{0};
+inline std::atomic<uint64_t> g_diag_fw_skip_title{0};
+inline std::atomic<uint64_t> g_prof_rt_frames{0};
+inline std::atomic<uint64_t> g_prof_rt_busy_us{0};
+inline std::atomic<uint64_t> g_prof_export_wait_cnt{0};
+inline std::atomic<uint64_t> g_prof_export_wait_ticks{0};
+inline std::atomic<uint64_t> g_prof_export_rb_ticks{0};
+inline std::atomic<uint64_t> g_prof_export_prep_ticks{0};
+inline std::atomic<uint64_t> g_prof_tex_upload_cnt{0};
+inline std::atomic<uint64_t> g_prof_tex_upload_bytes{0};
+inline std::atomic<uint64_t> g_prof_tex_upload_ticks{0};
+inline std::atomic<uint64_t> g_prof_vf_copy_cnt{0};
+inline std::atomic<uint64_t> g_prof_vf_copy_ticks{0};
+inline std::atomic<uint64_t> g_prof_swap_wait_ticks{0};
+inline std::atomic<uint64_t> g_prof_fence_wait_cnt{0};
+inline std::atomic<uint64_t> g_prof_fence_wait_ticks{0};
+inline std::atomic<uint64_t> g_prof_gt_frames{0};
+inline std::atomic<uint64_t> g_prof_gt_draw_cnt{0};
+inline std::atomic<uint64_t> g_prof_gt_draw_ticks{0};
+inline std::atomic<uint64_t> g_prof_gt_cb_cnt{0};
+inline std::atomic<uint64_t> g_prof_gt_cb_ticks{0};
+inline std::atomic<uint64_t> g_prof_gt_cb_guest_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_beg_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_end_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_run_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_qbs_ticks{0};
+inline std::atomic<uint64_t> g_prof_gt_fw_cnt{0};
+inline std::atomic<uint64_t> g_prof_gt_fw_ticks{0};
+inline std::atomic<uint64_t> g_prof_gt_swap_pre_ticks{0};
+inline std::atomic<uint64_t> g_prof_gt_swap_q_ticks{0};
+inline std::atomic<uint64_t> g_prof_gt_frame_ticks{0};
 inline std::atomic<bool> g_menu_open{false};
 inline std::atomic<int> g_menu_cursor{0};
 inline std::atomic<uint64_t> g_menu_saved_until_ms{0};
@@ -98,6 +131,22 @@ struct ScopedTick {
 struct FenceWaitScope {
   FenceWaitScope() { ++t_fence_wait_depth; }
   ~FenceWaitScope() { --t_fence_wait_depth; }
+};
+
+struct PerfScope {
+  std::atomic<uint64_t>& ticks_out;
+  std::atomic<uint64_t>* cnt_out;
+  uint64_t t0;
+  bool active;
+  explicit PerfScope(std::atomic<uint64_t>& ticks, std::atomic<uint64_t>* cnt = nullptr,
+                     bool enable = true) noexcept
+      : ticks_out(ticks), cnt_out(cnt), t0(enable ? NowTicks() : 0), active(enable) {}
+  ~PerfScope() {
+    if (active) {
+      ticks_out.fetch_add(NowTicks() - t0, std::memory_order_relaxed);
+      if (cnt_out) cnt_out->fetch_add(1, std::memory_order_relaxed);
+    }
+  }
 };
 
 }  // namespace timeshift::telemetry

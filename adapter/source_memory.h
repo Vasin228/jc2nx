@@ -76,6 +76,7 @@ class DeviceSources {
   SourceRuntime& runtime_;
   SourceConfig config_;
   uint32_t packet_ = 0, fence_ = 0, device_ = 0, next_tag_ = 0, source_bytes_ = 0;
+  uint8_t* device_host_ = nullptr;
   std::vector<Chunk> chunks_;
   bool segment_ = false, closing_ = false, faulted_ = false;
   std::optional<uint32_t> close_fence_;

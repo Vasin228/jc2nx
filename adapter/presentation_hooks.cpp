@@ -8,6 +8,10 @@ extern std::atomic<uint32_t> g_telemetry_frame_draws;
 }  // namespace timeshift::telemetry
 #include "timeshift_device_layout.h"
 #include "perf_breakdown.h"
+#include "live_diag.h"
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
 
 #include "renut_engine/gpu/backend/memory_report.h"
 #include "renut_engine/gpu/backend/queued.h"
@@ -32,13 +36,13 @@ REX_EXTERN(__imp__sub_821BAC58);  // Swap
 REX_EXTERN(__imp__sub_821BA828);  // SynchronizeToPresentationInterval
 
 namespace timeshift::renderer {
+std::atomic<uint64_t> g_swap_calls{0};
 namespace {
 using namespace timeshift::d3d6274::layout;
 
 constexpr uint32_t kPresentRetiredCount = 16776;
 constexpr uint32_t kMaxFramesInFlight = 2;
 
-std::atomic<uint64_t> g_swap_calls{0};
 std::atomic<uint64_t> g_sync_calls{0};
 
 bool Owned(uint32_t device) {
@@ -66,6 +70,8 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
 
   static std::atomic<uint64_t> s_swap_entry_count{0};
   const uint64_t entry_num = ++s_swap_entry_count;
+  jc2::diag::g_live_diag.swap_stage.store(1, std::memory_order_release);
+  jc2::diag::g_live_diag.last_swap_tick.store(jc2::diag::ReadSysTick(), std::memory_order_relaxed);
   if (entry_num == 1 || (entry_num % 60) == 0) {
     REXLOG_INFO("[present] NativeSwap entry #{}: dev=0x{:08X}, fb=0x{:08X}, owned={}",
                 entry_num, device_va, front_buffer_va, is_owned);
@@ -79,6 +85,7 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     }
 
     auto& registry = DeviceRegistryRuntime();
+    const uint64_t swap_pre_t0 = timeshift::telemetry::NowTicks();
     std::span<uint8_t> dev_span;
     uint32_t swap_count_val = 0;
     {
@@ -112,20 +119,29 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
       renut::gpu::Video::SetGammaRamp(dev_span.data() + gamma_ramp);
       lease->sources.Submit();
     }
+    timeshift::telemetry::g_prof_gt_swap_pre_ticks.fetch_add(
+        timeshift::telemetry::NowTicks() - swap_pre_t0, std::memory_order_relaxed);
 
     if (swap_count_val > Word(dev_span, kPresentRetiredCount) + kMaxFramesInFlight) {
+      jc2::diag::g_live_diag.swap_stage.store(2, std::memory_order_release);
       timeshift::telemetry::FenceWaitScope wait_scope;
+      const uint64_t sw_t0 = timeshift::telemetry::NowTicks();
       while (swap_count_val > Word(dev_span, kPresentRetiredCount) + kMaxFramesInFlight) {
         if (!renut::gpu::render_thread::WaitForFenceProgress(std::chrono::milliseconds(2))) {
           break;
         }
         registry.Memory().RunCallbacks();
       }
+      timeshift::telemetry::g_prof_swap_wait_ticks.fetch_add(
+          timeshift::telemetry::NowTicks() - sw_t0, std::memory_order_relaxed);
     }
 
+    jc2::diag::g_live_diag.swap_stage.store(3, std::memory_order_release);
+    const uint64_t swap_q_t0 = timeshift::telemetry::NowTicks();
     const uint64_t swap_ordinal = swap_count_val;
     renut::gpu::render_thread::QueueFrame([device_va, front_buffer_va, swap_ordinal] {
       using namespace renut::gpu;
+      jc2::diag::g_live_diag.render_thread_stage.store(1, std::memory_order_release);
       PresentImage image{};
       {
         std::lock_guard lock(State().mutex);
@@ -140,8 +156,10 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
         LatchResolutionScaleLocked();
       }
 
+      jc2::diag::g_live_diag.render_thread_stage.store(2, std::memory_order_release);
       Video::NotePresentingSwap(swap_ordinal);
       Video::Present(image.texture ? &image : nullptr);
+      jc2::diag::g_live_diag.render_thread_stage.store(3, std::memory_order_release);
       if (swap_ordinal == 1 || swap_ordinal == 10 || swap_ordinal == 60) {
         REXLOG_INFO("[present] RenderThread frame #{}: fb=0x{:08X}, has_tex={}, draws={}",
                     swap_ordinal, front_buffer_va, image.texture != nullptr,
@@ -152,15 +170,20 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
         std::lock_guard lock(State().mutex);
         ::renut::gpu::SyncPipelineListLocked();
       }
+      jc2::diag::g_live_diag.render_thread_stage.store(4, std::memory_order_release);
       ::renut::gpu::MaybeReportMemory();
 
       if (auto* dev = GuestPtr<uint8_t>(device_va)) {
         auto& retired = *reinterpret_cast<be_u32*>(dev + kPresentRetiredCount);
         retired = uint32_t(swap_ordinal);
       }
+      jc2::diag::g_live_diag.render_thread_stage.store(5, std::memory_order_release);
     });
 
+    jc2::diag::g_live_diag.swap_stage.store(4, std::memory_order_release);
     registry.Memory().RunCallbacks();
+    timeshift::telemetry::g_prof_gt_swap_q_ticks.fetch_add(
+        timeshift::telemetry::NowTicks() - swap_q_t0, std::memory_order_relaxed);
 
     {
       const uint64_t now = timeshift::telemetry::NowTicks();
@@ -173,6 +196,9 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
         s_last_tick = now;
         s_win_start = now;
       } else {
+        timeshift::telemetry::g_prof_gt_frames.fetch_add(1, std::memory_order_relaxed);
+        timeshift::telemetry::g_prof_gt_frame_ticks.fetch_add(
+            now - s_last_tick, std::memory_order_relaxed);
         const double dt_ms = std::clamp(timeshift::telemetry::TicksToMs(now - s_last_tick), 0.1, 2000.0);
         s_last_tick = now;
         ++s_win_frames;
@@ -198,6 +224,10 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     }
 
     const uint64_t call_idx = g_swap_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    jc2::diag::g_live_diag.swap_calls.store(call_idx, std::memory_order_relaxed);
+    jc2::diag::g_live_diag.draws.store(
+        timeshift::telemetry::g_telemetry_frame_draws.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
     if (call_idx == 1 || (call_idx % 60) == 0) {
       const uint32_t retired = Word(dev_span, kPresentRetiredCount);
       REXLOG_INFO("[present] Progress: frame #{}, swap_count={}, retired={}, in_flight={}",
@@ -205,6 +235,7 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
       std::fflush(stdout);
     }
 
+    jc2::diag::g_live_diag.swap_stage.store(5, std::memory_order_release);
     ctx.r3.u64 = 0;  // S_OK
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[present] NativeSwap EXCEPTION: %s\n", e.what());
@@ -249,3 +280,76 @@ void NativeSynchronizeToPresentationInterval(PPCContext& ctx, uint8_t* base) {
 
 REX_EXTERN(sub_821BAC58) { timeshift::renderer::NativeSwap(ctx, base); }
 REX_EXTERN(sub_821BA828) { timeshift::renderer::NativeSynchronizeToPresentationInterval(ctx, base); }
+
+extern "C" void Jc2LogHeartbeatStats(uint64_t elapsed_s, uint64_t audout) {
+  using namespace timeshift::telemetry;
+  uint64_t mem_used = 0;
+  uint64_t mem_total = 0;
+#if defined(__SWITCH__)
+  svcGetInfo(&mem_used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+  svcGetInfo(&mem_total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+#endif
+  jc2::diag::g_live_diag.mem_used_bytes.store(mem_used, std::memory_order_relaxed);
+  jc2::diag::g_live_diag.mem_total_bytes.store(mem_total, std::memory_order_relaxed);
+  const uint64_t draws_now = g_telemetry_frame_draws.load(std::memory_order_relaxed);
+  jc2::diag::g_live_diag.draws.store(draws_now, std::memory_order_relaxed);
+  REXLOG_INFO(
+      "[heartbeat] JC2 UI loop running, time={}s audout={} fps={:.1f} min_fps={:.1f} frame_ms={:.1f} gpu_ms={:.1f} swaps={} frames_done={} draws={} beg_cb={} end_cb={} run_cb={} fw_skip_title={} mem_mb={}/{}",
+      elapsed_s, audout,
+      g_hud_fps_x10.load(std::memory_order_relaxed) / 10.0,
+      g_hud_min_fps_x10.load(std::memory_order_relaxed) / 10.0,
+      g_hud_frame_ms_x10.load(std::memory_order_relaxed) / 10.0,
+      g_hud_gpu_ms_x10.load(std::memory_order_relaxed) / 10.0,
+      timeshift::renderer::g_swap_calls.load(std::memory_order_relaxed),
+      renut::gpu::render_thread::FramesDone(),
+      draws_now,
+      g_diag_beg_cb.load(std::memory_order_relaxed),
+      g_diag_end_cb.load(std::memory_order_relaxed),
+      g_diag_run_cb.load(std::memory_order_relaxed),
+      g_diag_fw_skip_title.load(std::memory_order_relaxed),
+      mem_used / (1024ull * 1024ull),
+      mem_total / (1024ull * 1024ull));
+  {
+    const uint64_t rt_f = g_prof_rt_frames.exchange(0, std::memory_order_relaxed);
+    const double div = double(std::max<uint64_t>(rt_f, 1));
+    const double rt_busy = double(g_prof_rt_busy_us.exchange(0, std::memory_order_relaxed)) * 1e-3 / div;
+    const uint64_t ew_cnt = g_prof_export_wait_cnt.exchange(0, std::memory_order_relaxed);
+    const double ew_ms = TicksToMs(g_prof_export_wait_ticks.exchange(0, std::memory_order_relaxed)) / div;
+    const double erb_ms = TicksToMs(g_prof_export_rb_ticks.exchange(0, std::memory_order_relaxed)) / div;
+    const double ep_ms = TicksToMs(g_prof_export_prep_ticks.exchange(0, std::memory_order_relaxed)) / div;
+    const uint64_t tu_cnt = g_prof_tex_upload_cnt.exchange(0, std::memory_order_relaxed);
+    const uint64_t tu_kb = g_prof_tex_upload_bytes.exchange(0, std::memory_order_relaxed) / 1024ull;
+    const double tu_ms = TicksToMs(g_prof_tex_upload_ticks.exchange(0, std::memory_order_relaxed)) / div;
+    const uint64_t vf_cnt = g_prof_vf_copy_cnt.exchange(0, std::memory_order_relaxed);
+    const double vf_ms = TicksToMs(g_prof_vf_copy_ticks.exchange(0, std::memory_order_relaxed)) / div;
+    const double sw_ms = TicksToMs(g_prof_swap_wait_ticks.exchange(0, std::memory_order_relaxed)) / div;
+    const uint64_t fw_cnt = g_prof_fence_wait_cnt.exchange(0, std::memory_order_relaxed);
+    const double fw_ms = TicksToMs(g_prof_fence_wait_ticks.exchange(0, std::memory_order_relaxed)) / div;
+    REXLOG_INFO(
+        "[perf] rt_f={} rt_busy={:.1f}ms exp_w={:.1f}ms({}) exp_rb={:.1f}ms exp_prep={:.1f}ms tex_up={:.1f}ms({},{}KB/f) vf={:.1f}ms({}) swap_w={:.1f}ms fw={:.1f}ms({})",
+        rt_f, rt_busy, ew_ms, ew_cnt, erb_ms, ep_ms, tu_ms, tu_cnt,
+        uint64_t(double(tu_kb) / div), vf_ms, vf_cnt, sw_ms, fw_ms, fw_cnt);
+    const uint64_t gt_f = g_prof_gt_frames.exchange(0, std::memory_order_relaxed);
+    const double gt_div = double(std::max<uint64_t>(gt_f, 1));
+    const double gt_frame = TicksToMs(g_prof_gt_frame_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t gd_cnt = g_prof_gt_draw_cnt.exchange(0, std::memory_order_relaxed);
+    const double gd_ms = TicksToMs(g_prof_gt_draw_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t gc_cnt = g_prof_gt_cb_cnt.exchange(0, std::memory_order_relaxed);
+    const double gc_ms = TicksToMs(g_prof_gt_cb_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const double gcg_ms = TicksToMs(g_prof_gt_cb_guest_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t gf_cnt = g_prof_gt_fw_cnt.exchange(0, std::memory_order_relaxed);
+    const double gf_ms = TicksToMs(g_prof_gt_fw_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const double gsp_ms = TicksToMs(g_prof_gt_swap_pre_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const double gsq_ms = TicksToMs(g_prof_gt_swap_q_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    REXLOG_INFO(
+        "[perf2] gt_f={} gt_frame={:.1f}ms draw_hk={:.1f}ms({}) cb_hk={:.1f}ms({},g={:.1f}ms) fw_hk={:.1f}ms({}) swap_pre={:.1f}ms swap_q={:.1f}ms",
+        gt_f, gt_frame, gd_ms, gd_cnt, gc_ms, gc_cnt, gcg_ms, gf_ms, gf_cnt, gsp_ms, gsq_ms);
+    const double cb_beg = TicksToMs(g_prof_cb_beg_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const double cb_end = TicksToMs(g_prof_cb_end_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const double cb_run = TicksToMs(g_prof_cb_run_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const double cb_qbs = TicksToMs(g_prof_cb_qbs_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    REXLOG_INFO(
+        "[perf3] cb_beg={:.1f}ms cb_end={:.1f}ms cb_run={:.1f}ms cb_qbs={:.1f}ms",
+        cb_beg, cb_end, cb_run, cb_qbs);
+  }
+}

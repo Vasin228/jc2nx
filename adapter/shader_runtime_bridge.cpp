@@ -107,9 +107,45 @@ void AfterDeclarationCreation(uint32_t declaration, uint32_t elements) {
       REXLOG_INFO("[shader] Registered Decl #{} (va=0x{:08X}, bytes={})",
                   n, declaration, copy.elements.size());
     }
-  } else {
-    RGPU_ERROR("JC2 declaration {:08X}: capture rejected ({})", declaration, unsigned(copy.error));
+    return;
   }
+
+  auto read_fallback = [&](uint32_t va, size_t size) -> const uint8_t* {
+    if (!va || !size || uint64_t(va) + size > (uint64_t{1} << 32)) return nullptr;
+    if (auto sp = memory.Virtual(va, size); sp.size() == size) return sp.data();
+    auto* km = REX_KERNEL_MEMORY();
+    if (km && va >= 0x40000000u && uint64_t(va) + size <= 0x80000000u) {
+      return km->TranslateVirtual<const uint8_t*>(va);
+    }
+    return nullptr;
+  };
+
+  if (const uint8_t* hdr = read_fallback(declaration, 52)) {
+    const uint32_t count = (uint32_t(hdr[24]) << 24) | (uint32_t(hdr[25]) << 16) |
+                           (uint32_t(hdr[26]) << 8) | uint32_t(hdr[27]);
+    if (count <= 64) {
+      std::vector<uint8_t> fallback_elems;
+      bool ok = true;
+      if (count > 0) {
+        const size_t bytes = size_t(count) * d3d6274::kVertexElementBytes;
+        const uint8_t* el = read_fallback(declaration + 52u, bytes);
+        if (el) {
+          fallback_elems.assign(el, el + bytes);
+        } else {
+          ok = false;
+        }
+      }
+      if (ok) {
+        renut::gpu::RegisterCopiedGuestDeclaration(declaration, fallback_elems);
+        g_decl_registered.fetch_add(1, std::memory_order_relaxed);
+        REXLOG_INFO("[shader] Registered Decl fallback (va=0x{:08X}, elements_va=0x{:08X}, count={}, orig_err={})",
+                    declaration, elements, count, unsigned(copy.error));
+        return;
+      }
+    }
+  }
+
+  RGPU_ERROR("JC2 declaration {:08X}: capture rejected ({})", declaration, unsigned(copy.error));
 }
 
 void BeforeResourceDestroy(uint32_t resource) {

@@ -41,7 +41,8 @@ d3d6274::BootstrapMemory DeviceSources::BootstrapMemory() const {
 }
 
 std::span<uint8_t> DeviceSources::Device(bool allow_recording) {
-  auto p = runtime_.Map(device_, kDeviceBytes);
+  auto p = device_host_ ? std::span<uint8_t>(device_host_, kDeviceBytes)
+                        : runtime_.Map(device_, kDeviceBytes);
   if (!device_ || p.size() != kDeviceBytes || (!allow_recording && Read(p, kCommandBufferOffset)) ||
       Read(p, 10908) != next_tag_)
     throw std::logic_error("JC2 source owner/device contract changed");
@@ -58,6 +59,7 @@ bool DeviceSources::Attach(uint32_t device) {
       !(Read(p, 10908) & 1) || runtime_.Completed(fence_) != uint32_t(Read(p, 10908) - 2))
     return false;
   device_ = device;
+  device_host_ = p.data();
   next_tag_ = Read(p, 10908);
   p[10941] &= 0xFD;
   return true;
@@ -171,7 +173,6 @@ std::optional<uint32_t> DeviceSources::Seal() {
       c.tag = tag;
     }
   next_tag_ += 2;
-  p = runtime_.Map(device_, kDeviceBytes);
   Write(p, 10908, next_tag_);
   RewindPackets();
   return tag;
@@ -241,6 +242,7 @@ bool DeviceSources::ReleaseAll() {
   if (ok) {
     chunks_.clear();
     source_bytes_ = 0;
+    device_host_ = nullptr;
   }
   return ok;
 }
@@ -258,6 +260,7 @@ bool DeviceSources::Close(std::chrono::milliseconds budget) {
   Write(p, 10896, 0);
   Write(p, 10900, 0);
   device_ = 0;
+  device_host_ = nullptr;
   return ReleaseAll();
 }
 

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Generate official ReXGlue vtable/leaf function supplements for Just Cause 2.
 
-Scans decrypted XEX2 images (default.xex and PathEngine.dll) for .rdata code
-pointers outside .pdata that were missed by static CFG discovery, invokes the
-official ReXGlue codegen in a temporary staging directory, and emits
-`generated/<module>/jc2_vtable_supplement.cpp` registering all newly discovered
-functions without regenerating or invalidating existing guest objects.
+Scans decrypted XEX2 images (default.xex and PathEngine.dll) for .rdata, .data,
+and non-jump-table .text (lis+addi/ori) code pointers outside .pdata that were
+missed by static CFG discovery, invokes the official ReXGlue codegen in a
+temporary staging directory, and emits `generated/<module>/jc2_vtable_supplement.cpp`
+registering all newly discovered functions without regenerating or invalidating
+existing guest objects.
 """
 
 from __future__ import annotations
@@ -75,7 +76,28 @@ def decrypt_and_expand_xex(xex_path: Path) -> bytearray:
     return out
 
 
-def find_missing_rdata_funcs(pe: bytearray, known_addrs: set[int]) -> list[int]:
+def looks_like_code(pe: bytearray, img_base: int, va: int) -> bool:
+    off = va - img_base
+    if off < 0 or off + 4 > len(pe):
+        return False
+    w = struct.unpack('>I', pe[off : off + 4])[0]
+    if w in (0, 0xFFFFFFFF):
+        return False
+    op = (w >> 26) & 0x3F
+    return op not in (0, 1, 2, 5, 6, 9, 22, 56, 57, 60, 61)
+
+
+def is_jump_table(pe: bytearray, img_base: int, va: int, text_lo: int, text_hi: int) -> bool:
+    off = va - img_base
+    if off < 0 or off + 16 > len(pe):
+        return False
+    words = struct.unpack('>4I', pe[off : off + 16])
+    return sum(1 for w in words if text_lo <= w < text_hi and (w & 3) == 0) >= 2
+
+
+def find_missing_indirect_funcs(
+    pe: bytearray, known_addrs: set[int], label: str
+) -> list[int]:
     pe_hdr = struct.unpack('<I', pe[0x3C:0x40])[0]
     num_sec = struct.unpack('<H', pe[pe_hdr + 6 : pe_hdr + 8])[0]
     opt_sz = struct.unpack('<H', pe[pe_hdr + 20 : pe_hdr + 22])[0]
@@ -90,7 +112,6 @@ def find_missing_rdata_funcs(pe: bytearray, known_addrs: set[int]) -> list[int]:
         secs[name] = (vaddr, vsize)
 
     text_off, text_sz = secs['.text']
-    rdata_off, rdata_sz = secs['.rdata']
     pdata_off, pdata_sz = secs['.pdata']
 
     pdata_ranges: list[tuple[int, int]] = []
@@ -108,12 +129,65 @@ def find_missing_rdata_funcs(pe: bytearray, known_addrs: set[int]) -> list[int]:
 
     text_lo = img_base + text_off
     text_hi = text_lo + text_sz
-    missing: set[int] = set()
-    for off in range(rdata_off, rdata_off + rdata_sz - 3, 4):
-        val = struct.unpack('>I', pe[off : off + 4])[0]
-        if text_lo <= val < text_hi and (val & 3) == 0 and val not in known_addrs and not in_pdata(val):
-            missing.add(val)
-    return sorted(missing)
+
+    def scan_data_section(sec_name: str) -> set[int]:
+        if sec_name not in secs:
+            return set()
+        sec_off, sec_sz = secs[sec_name]
+        hits: set[int] = set()
+        for off in range(sec_off, sec_off + sec_sz - 3, 4):
+            val = struct.unpack('>I', pe[off : off + 4])[0]
+            if text_lo <= val < text_hi and (val & 3) == 0 and val not in known_addrs and not in_pdata(val):
+                if looks_like_code(pe, img_base, val):
+                    hits.add(val)
+        return hits
+
+    rdata_hits = scan_data_section('.rdata')
+    data_hits = scan_data_section('.data')
+
+    text_raw: set[int] = set()
+    reg_hi: dict[int, int] = {}
+    for off in range(text_off, text_off + text_sz, 4):
+        insn = struct.unpack('>I', pe[off : off + 4])[0]
+        op = (insn >> 26) & 0x3F
+        rd = (insn >> 21) & 0x1F
+        ra = (insn >> 16) & 0x1F
+        imm = insn & 0xFFFF
+        if op == 15 and ra == 0:  # lis rd, simm
+            reg_hi[rd] = (imm << 16) & 0xFFFFFFFF
+        elif op == 14 and ra in reg_hi:  # addi rd, ra, simm
+            simm = imm - 0x10000 if imm >= 0x8000 else imm
+            val = (reg_hi[ra] + simm) & 0xFFFFFFFF
+            if text_lo <= val < text_hi and (val & 3) == 0 and val not in known_addrs and not in_pdata(val):
+                text_raw.add(val)
+            if rd != ra:
+                reg_hi.pop(rd, None)
+        elif op == 24 and rd in reg_hi:  # ori ra, rs, uimm (rs encoded in bits 21..25)
+            val = (reg_hi[rd] | imm) & 0xFFFFFFFF
+            if text_lo <= val < text_hi and (val & 3) == 0 and val not in known_addrs and not in_pdata(val):
+                text_raw.add(val)
+            if ra != rd:
+                reg_hi.pop(ra, None)
+        else:
+            if insn in (0x4E800020, 0x4E800420) or op == 18:
+                reg_hi.clear()
+            elif op in (14, 15, 32, 33, 34, 35, 40, 42, 48, 50, 58):
+                reg_hi.pop(rd, None)
+
+    text_hits = {
+        val
+        for val in text_raw
+        if looks_like_code(pe, img_base, val)
+        and not is_jump_table(pe, img_base, val, text_lo, text_hi)
+    }
+
+    union = sorted(rdata_hits | data_hits | text_hits)
+    print(
+        f'[vtable] {label} missing indirect funcs: rdata={len(rdata_hits)}, '
+        f'data={len(data_hits)}, text={len(text_hits)}, total={len(union)}',
+        flush=True,
+    )
+    return union
 
 
 def load_known_addrs(gen_dir: Path) -> set[int]:
@@ -252,9 +326,8 @@ def main() -> int:
     existing_def = load_known_addrs(gen_def)
     existing_pe = load_known_addrs(gen_pe)
 
-    missing_def = find_missing_rdata_funcs(decrypt_and_expand_xex(default_xex), existing_def)
-    missing_pe = find_missing_rdata_funcs(decrypt_and_expand_xex(pathengine_dll), existing_pe)
-    print(f'[vtable] Discovered missing .rdata functions: default={len(missing_def)}, pathengine={len(missing_pe)}', flush=True)
+    missing_def = find_missing_indirect_funcs(decrypt_and_expand_xex(default_xex), existing_def, 'default.xex')
+    missing_pe = find_missing_indirect_funcs(decrypt_and_expand_xex(pathengine_dll), existing_pe, 'PathEngine.dll')
 
     stage = Path('/tmp/jc2_vtable_regen')
     if stage.exists():

@@ -30,15 +30,15 @@ DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
 APP_NACP = BUILD_APP / 'jc2.nacp'
 NRO_TITLE = 'Just Cause 2'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p007-newgame-hud')[:15]
-GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O1')
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p024-cb-bright')[:15]
+GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O2')
 MAX_WORKERS = int(os.environ.get('JC2_JOBS', '4'))
 
 REQUIRED_JC2_HOOKS = {
     # Lifecycle / ring
-    'sub_821BA370', 'sub_821B9DC8', 'sub_821B8F38', 'sub_821B93E0', 'sub_821B9610',
+    'sub_821BA370', 'sub_821B9DC8', 'sub_821B8F38', 'sub_821B93E0', 'sub_821B9610', 'sub_821B9758',
     # Command buffers
-    'sub_821BBA38', 'sub_821BC0C0', 'sub_821BC498',
+    'sub_821BBA38', 'sub_821BC0C0', 'sub_821BC498', 'sub_821BBF90',
     # Shader / resource capture & destroy
     'sub_821C5368', 'sub_821C4A40', 'sub_821C4E68', 'sub_821C61E0',
     # Draw / Clear / Resolve
@@ -185,6 +185,7 @@ def build_common_flags(sdk_dir: Path, renut_up: Path, gen_inc: Path) -> list[str
         '-DTIMESHIFT_DEV_BUILD=0', '-DTIMESHIFT_DETAILED_TELEMETRY=0',
         '-DREXGLUE_PLATFORM_SWITCH=1', '-DSA2_SWITCH_NO_NVK=1',
         '-DSPDLOG_FMT_EXTERNAL', '-DVK_USE_PLATFORM_VI_NN',
+        f'-I{ROOT}/integration/include',
         f'-I{ROOT}/build/include',
         f'-I{ROOT}/adapter',
         f'-I{sdk_dir}/include',

@@ -20,6 +20,7 @@
 #endif
 
 #include "jc2_init.h"
+#include "../adapter/live_diag.h"
 #include "renut_engine/gpu/overlay/app_integration.h"
 #include "renut_engine/gpu/backend/video.h"
 #include "shader_runtime_bridge.h"
@@ -80,6 +81,8 @@ void InstallCrashHandlers() {
   s_installed = true;
 
   std::set_terminate([]() {
+    jc2::diag::g_live_diag.fatal_kind.store(1, std::memory_order_relaxed);
+    jc2::diag::g_live_diag.fatal_tick.store(jc2::diag::ReadSysTick(), std::memory_order_release);
     std::fprintf(stderr, "\n[FATAL] std::terminate() called!\n");
     try {
       auto ex = std::current_exception();
@@ -113,6 +116,9 @@ void InstallCrashHandlers() {
   });
 
   auto sig_handler = [](int sig) {
+    jc2::diag::g_live_diag.fatal_kind.store(2, std::memory_order_relaxed);
+    jc2::diag::g_live_diag.fatal_sig.store(static_cast<uint32_t>(sig), std::memory_order_relaxed);
+    jc2::diag::g_live_diag.fatal_tick.store(jc2::diag::ReadSysTick(), std::memory_order_release);
     std::fprintf(stderr, "\n[FATAL] Caught signal: %d!\n", sig);
     rex::FlushLogging();
     std::fflush(stdout);
@@ -179,7 +185,7 @@ class Jc2SwitchApp : public rex::ReXApp {
     ApplyBootLogLevels();
     renut::gpu::ConfigureRuntime(config);
     timeshift::renderer::SetCoordinatedBackendActive(true);
-    REXLOG_INFO("[jc2] Stage 2B GPU Bringup Build p007-newgame-hud (deko3d / ReNut)");
+        REXLOG_INFO("[jc2] Stage 2B GPU Bringup Build p024-cb-bright (deko3d / ReNut)");
     std::fflush(stdout);
   }
 

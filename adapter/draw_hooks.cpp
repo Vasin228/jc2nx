@@ -2,6 +2,7 @@
 #include "draw_runtime_bridge.h"
 #include "draw_abi.h"
 #include "device_registry.h"
+#include "perf_breakdown.h"
 #include "render_drop_telemetry.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/guest/command_buffers.h"
@@ -78,6 +79,9 @@ REX_EXTERN(sub_82C76C38) {  // DrawVertices
       __imp__sub_82C76C38(ctx, base);
       return;
     }
+    timeshift::telemetry::PerfScope draw_prof(
+        timeshift::telemetry::g_prof_gt_draw_ticks,
+        &timeshift::telemetry::g_prof_gt_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -111,6 +115,9 @@ REX_EXTERN(sub_82C77028) {  // DrawIndexedVertices
       __imp__sub_82C77028(ctx, base);
       return;
     }
+    timeshift::telemetry::PerfScope draw_prof(
+        timeshift::telemetry::g_prof_gt_draw_ticks,
+        &timeshift::telemetry::g_prof_gt_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -145,6 +152,9 @@ REX_EXTERN(sub_82C76B98) {  // DrawIndexedVerticesUP
       __imp__sub_82C76B98(ctx, base);
       return;
     }
+    timeshift::telemetry::PerfScope draw_prof(
+        timeshift::telemetry::g_prof_gt_draw_ticks,
+        &timeshift::telemetry::g_prof_gt_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -189,6 +199,9 @@ REX_EXTERN(sub_82C761E8) {  // BeginVertices
       __imp__sub_82C761E8(ctx, base);
       return;
     }
+    timeshift::telemetry::PerfScope draw_prof(
+        timeshift::telemetry::g_prof_gt_draw_ticks,
+        &timeshift::telemetry::g_prof_gt_draw_cnt, !is_nested);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, is_nested, owned);
     if (!owned) {
@@ -237,6 +250,9 @@ REX_EXTERN(sub_82C76680) {  // BeginIndexedVertices
       __imp__sub_82C76680(ctx, base);
       return;
     }
+    timeshift::telemetry::PerfScope draw_prof(
+        timeshift::telemetry::g_prof_gt_draw_ticks,
+        &timeshift::telemetry::g_prof_gt_draw_cnt, !is_nested);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, is_nested, owned);
     if (!owned) {
@@ -292,6 +308,9 @@ REX_EXTERN(sub_821D88F0) {  // ClearF
       __imp__sub_821D88F0(ctx, base);
       return;
     }
+    timeshift::telemetry::PerfScope draw_prof(
+        timeshift::telemetry::g_prof_gt_draw_ticks,
+        &timeshift::telemetry::g_prof_gt_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -320,6 +339,9 @@ REX_EXTERN(sub_821CFDE8) {  // Resolve
       __imp__sub_821CFDE8(ctx, base);
       return;
     }
+    timeshift::telemetry::PerfScope draw_prof(
+        timeshift::telemetry::g_prof_gt_draw_ticks,
+        &timeshift::telemetry::g_prof_gt_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
