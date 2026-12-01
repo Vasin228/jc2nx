@@ -73,6 +73,34 @@ struct alignas(64) SetterMarks {
 };
 static_assert(sizeof(SetterMarks) == 64);
 inline SetterMarks g_setter_marks;
+struct ThreadCbMarks {
+  uint32_t device = 0;
+  uint64_t chunks[2] = {0, 0};
+};
+inline thread_local ThreadCbMarks t_cb_marks;
+
+inline void BeginCbMarks(uint32_t device) {
+  t_cb_marks.device = device;
+  t_cb_marks.chunks[0] = ~uint64_t(0);
+  t_cb_marks.chunks[1] = ~uint64_t(0);
+}
+inline void EndCbMarks(uint32_t device) {
+  if (t_cb_marks.device == device) {
+    t_cb_marks.device = 0;
+    t_cb_marks.chunks[0] = ~uint64_t(0);
+    t_cb_marks.chunks[1] = ~uint64_t(0);
+  }
+}
+inline ChunkBits TakeCbMarks(uint32_t device, bool &active) {
+  if (t_cb_marks.device != device) {
+    active = false;
+    return {{~uint64_t(0), ~uint64_t(0)}};
+  }
+  active = true;
+  const ChunkBits b{{t_cb_marks.chunks[0], t_cb_marks.chunks[1]}};
+  t_cb_marks.chunks[0] = t_cb_marks.chunks[1] = 0;
+  return b;
+}
 // sa2-nx (2026-10-28, sa2_renut_setters_precise): banjo-nx's setter rewrite (banjo_renut_touch_compare and
 // banjo_renut_tags_apart) for SA2's hot setters, set by the chain (backend/queued.cpp) while its marks are on. The
 // setters it names mark only the chunks whose bytes they changed, and keep the dirty bits they add out of the device:
@@ -99,8 +127,12 @@ constexpr uint32_t ChunkOf(uint32_t offset) {
 // Marks the one chunk of device byte 'offset' (a field within a chunk) for the chain's device.
 inline void MarkChunkOf(uint32_t device, uint32_t offset) {
   const uint32_t i = ChunkOf(offset);
-  if (device != g_setter_marks.device || i == ~0u) return;
-  g_setter_marks.chunks[i >> 6] |= uint64_t(1) << (i & 63);
+  if (i == ~0u) return;
+  if (device == g_setter_marks.device) {
+    g_setter_marks.chunks[i >> 6] |= uint64_t(1) << (i & 63);
+  } else if (device == t_cb_marks.device) {
+    t_cb_marks.chunks[i >> 6] |= uint64_t(1) << (i & 63);
+  }
 }
 // The bits held apart, dropped (the draw thread, where a capture clears m_Pending).
 inline void DropApart() {
@@ -114,21 +146,31 @@ inline void DropApart() {
 inline uint32_t MarkedDevice() { return g_setter_marks.device; }
 // Marks from a table (both words, unconditionally: the stream and texture entries have bits in both).
 inline void Mark(uint32_t device, ChunkBits bits) {
-  if (device != g_setter_marks.device) return;
-  g_setter_marks.chunks[0] |= bits.w[0];
-  g_setter_marks.chunks[1] |= bits.w[1];
+  if (device == g_setter_marks.device) {
+    g_setter_marks.chunks[0] |= bits.w[0];
+    g_setter_marks.chunks[1] |= bits.w[1];
+  } else if (device == t_cb_marks.device) {
+    t_cb_marks.chunks[0] |= bits.w[0];
+    t_cb_marks.chunks[1] |= bits.w[1];
+  }
 }
 // Fixed marks: only the words with bits are touched.
 template <uint64_t W0, uint64_t W1>
 inline void MarkFixed(uint32_t device) {
-  if (device != g_setter_marks.device) return;
-  if constexpr (W0 != 0) g_setter_marks.chunks[0] |= W0;
-  if constexpr (W1 != 0) g_setter_marks.chunks[1] |= W1;
+  if (device == g_setter_marks.device) {
+    if constexpr (W0 != 0) g_setter_marks.chunks[0] |= W0;
+    if constexpr (W1 != 0) g_setter_marks.chunks[1] |= W1;
+  } else if (device == t_cb_marks.device) {
+    if constexpr (W0 != 0) t_cb_marks.chunks[0] |= W0;
+    if constexpr (W1 != 0) t_cb_marks.chunks[1] |= W1;
+  }
 }
 // Every chunk: the setters whose writes are not followed.
 inline void MarkAll() {
   g_setter_marks.chunks[0] = ~uint64_t(0);
   g_setter_marks.chunks[1] = ~uint64_t(0);
+  t_cb_marks.chunks[0] = ~uint64_t(0);
+  t_cb_marks.chunks[1] = ~uint64_t(0);
 }
 // The marks so far, cleared (the draw thread, at a draw).
 inline ChunkBits TakeMarks() {

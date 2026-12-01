@@ -33,8 +33,8 @@ DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
 APP_NACP = BUILD_APP / 'jc2.nacp'
 NRO_TITLE = 'Just Cause 2'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p029-stage3')[:15]
-GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O2')
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p030-clean')[:15]
+GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O3')
 MAX_WORKERS = int(os.environ.get('JC2_JOBS', '8'))
 
 REQUIRED_JC2_HOOKS = {
@@ -53,8 +53,9 @@ REQUIRED_JC2_HOOKS = {
     'sub_821B9518', 'sub_821B8418', 'sub_821B9CA0', 'sub_821C3168',
     # Callback & presentation
     'sub_821B9700', 'sub_821BAC58', 'sub_821BA828',
-    # Fast HLE CRT & constant setters
+    # Fast HLE CRT, input, spinlock & constant setters
     'sub_82998650', 'sub_82997CF0', 'sub_821C4780', 'sub_821C4858',
+    'sub_82C73258', 'sub_82C73268', 'sub_829AF250',
     # Stage 2 D3D9 state setters + marks
     'sub_821C4E50', 'sub_821BF328', 'sub_821BF208', 'sub_821C2838',
     'sub_821C4A78', 'sub_821C4C80', 'sub_821BF730', 'sub_821BFA38',
@@ -250,15 +251,16 @@ def collect_compile_jobs(smoke_only: bool, app_src: Path):
         (gen_pe / 'jc2_register.cpp', BUILD_OBJ / 'pathengine/jc2_register.o', ['-O1', *pe_inc]),
     ]
 
+    guest_flags = [GUEST_OPT, '-fomit-frame-pointer', '-fno-rtti', '-Wno-unused-value']
     for src in sorted(gen_def.glob('jc2_recomp.*.cpp'), key=lambda p: int(p.stem.split('.')[-1])):
-        jobs.append((src, BUILD_OBJ / 'default' / f'{src.stem}.o', [GUEST_OPT, *def_inc]))
+        jobs.append((src, BUILD_OBJ / 'default' / f'{src.stem}.o', [*guest_flags, *def_inc]))
     if (gen_def / 'jc2_vtable_supplement.cpp').exists():
-        jobs.append((gen_def / 'jc2_vtable_supplement.cpp', BUILD_OBJ / 'default/jc2_vtable_supplement.o', [GUEST_OPT, *def_inc]))
+        jobs.append((gen_def / 'jc2_vtable_supplement.cpp', BUILD_OBJ / 'default/jc2_vtable_supplement.o', [*guest_flags, *def_inc]))
 
     for src in sorted(gen_pe.glob('jc2_recomp.*.cpp'), key=lambda p: int(p.stem.split('.')[-1])):
-        jobs.append((src, BUILD_OBJ / 'pathengine' / f'{src.stem}.o', [GUEST_OPT, *pe_inc]))
+        jobs.append((src, BUILD_OBJ / 'pathengine' / f'{src.stem}.o', [*guest_flags, *pe_inc]))
     if (gen_pe / 'jc2_vtable_supplement.cpp').exists():
-        jobs.append((gen_pe / 'jc2_vtable_supplement.cpp', BUILD_OBJ / 'pathengine/jc2_vtable_supplement.o', [GUEST_OPT, *pe_inc]))
+        jobs.append((gen_pe / 'jc2_vtable_supplement.cpp', BUILD_OBJ / 'pathengine/jc2_vtable_supplement.o', [*guest_flags, *pe_inc]))
 
     return jobs
 

@@ -30,6 +30,7 @@ extern std::atomic<uint32_t> g_telemetry_frame_draws;
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <mutex>
@@ -37,7 +38,7 @@ extern std::atomic<uint32_t> g_telemetry_frame_draws;
 REX_EXTERN(__imp__sub_821BAC58);  // Swap
 REX_EXTERN(__imp__sub_821BA828);  // SynchronizeToPresentationInterval
 
-REXCVAR_DEFINE_BOOL(jc2_guest_profiler, true, "JC2/Diag",
+REXCVAR_DEFINE_BOOL(jc2_guest_profiler, false, "JC2/Diag",
                     "Enable 268Hz guest hotspot sampler on Core 2");
 
 namespace timeshift::renderer {
@@ -49,6 +50,40 @@ constexpr uint32_t kPresentRetiredCount = 16776;
 constexpr uint32_t kMaxFramesInFlight = 2;
 
 std::atomic<uint64_t> g_sync_calls{0};
+
+struct SecBucket {
+  uint16_t fps_x10 = 0;
+  uint16_t avg_ms_x10 = 0;
+  uint16_t max_ms_x10 = 0;
+  uint16_t gpu_ms_x10 = 0;
+};
+constexpr uint32_t kSecRingCap = 16;
+std::mutex g_sec_mtx;
+SecBucket g_sec_ring[kSecRingCap]{};
+uint32_t g_sec_head = 0;
+uint32_t g_sec_count = 0;
+
+void PushSecBucket(const SecBucket& b) {
+  std::lock_guard<std::mutex> lock(g_sec_mtx);
+  const uint32_t tail = (g_sec_head + g_sec_count) % kSecRingCap;
+  g_sec_ring[tail] = b;
+  if (g_sec_count < kSecRingCap) {
+    ++g_sec_count;
+  } else {
+    g_sec_head = (g_sec_head + 1u) % kSecRingCap;
+  }
+}
+
+uint32_t DrainSecBuckets(SecBucket* out, uint32_t max_out) {
+  std::lock_guard<std::mutex> lock(g_sec_mtx);
+  const uint32_t n = std::min(g_sec_count, max_out);
+  for (uint32_t i = 0; i < n; ++i) {
+    out[i] = g_sec_ring[(g_sec_head + i) % kSecRingCap];
+  }
+  g_sec_head = (g_sec_head + n) % kSecRingCap;
+  g_sec_count -= n;
+  return n;
+}
 
 bool Owned(uint32_t device) {
   return PresentationHooksEnabled() &&
@@ -206,6 +241,10 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
       static uint32_t s_win_frames = 0;
       static double s_win_sum_ms = 0.0;
       static double s_win_max_ms = 0.0;
+      static uint32_t s_sec_frames = 0;
+      static double s_sec_sum_ms = 0.0;
+      static double s_sec_max_ms = 0.0;
+      static uint64_t s_sec_gpu_x10_sum = 0;
       if (s_last_tick == 0) {
         s_last_tick = now;
         s_win_start = now;
@@ -218,6 +257,30 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
         ++s_win_frames;
         s_win_sum_ms += dt_ms;
         s_win_max_ms = std::max(s_win_max_ms, dt_ms);
+        ++s_sec_frames;
+        s_sec_sum_ms += dt_ms;
+        s_sec_max_ms = std::max(s_sec_max_ms, dt_ms);
+        s_sec_gpu_x10_sum += timeshift::telemetry::g_hud_gpu_ms_x10.load(std::memory_order_relaxed);
+        if (s_sec_sum_ms >= 1000.0 && s_sec_frames > 0) {
+          auto clamp_u16 = [](double v) -> uint16_t {
+            if (v <= 0.0) return 0;
+            const long long r = std::llround(v);
+            return static_cast<uint16_t>(std::clamp<long long>(r, 0, 65535));
+          };
+          const double avg_ms = s_sec_sum_ms / double(s_sec_frames);
+          const double fps = 1000.0 / avg_ms;
+          const double avg_gpu_x10 = double(s_sec_gpu_x10_sum) / double(s_sec_frames);
+          SecBucket b;
+          b.fps_x10 = clamp_u16(fps * 10.0);
+          b.avg_ms_x10 = clamp_u16(avg_ms * 10.0);
+          b.max_ms_x10 = clamp_u16(s_sec_max_ms * 10.0);
+          b.gpu_ms_x10 = clamp_u16(avg_gpu_x10);
+          PushSecBucket(b);
+          s_sec_frames = 0;
+          s_sec_sum_ms = 0.0;
+          s_sec_max_ms = 0.0;
+          s_sec_gpu_x10_sum = 0;
+        }
         const double win_ms = timeshift::telemetry::TicksToMs(now - s_win_start);
         if (win_ms >= 250.0 && s_win_frames > 0) {
           const double avg_ms = s_win_sum_ms / double(s_win_frames);
@@ -326,6 +389,26 @@ extern "C" void Jc2LogHeartbeatStats(uint64_t elapsed_s, uint64_t audout) {
       mem_used / (1024ull * 1024ull),
       mem_total / (1024ull * 1024ull));
   {
+    timeshift::renderer::SecBucket buckets[timeshift::renderer::kSecRingCap]{};
+    const uint32_t nb = timeshift::renderer::DrainSecBuckets(buckets, timeshift::renderer::kSecRingCap);
+    if (nb > 0) {
+      char line[512];
+      size_t pos = 0;
+      for (uint32_t i = 0; i < nb && pos + 40 < sizeof(line); ++i) {
+        const auto& b = buckets[i];
+        const int n = std::snprintf(
+            line + pos, sizeof(line) - pos,
+            "%s%.1f(%.1f/%.1f,g=%.1f)",
+            (i == 0) ? "" : " ",
+            b.fps_x10 / 10.0, b.avg_ms_x10 / 10.0, b.max_ms_x10 / 10.0, b.gpu_ms_x10 / 10.0);
+        if (n > 0) {
+          pos += std::min<size_t>(static_cast<size_t>(n), sizeof(line) - pos - 1);
+        }
+      }
+      REXLOG_INFO("[fps-1s] {}", line);
+    }
+  }
+  {
     const uint64_t rt_f = g_prof_rt_frames.exchange(0, std::memory_order_relaxed);
     const double div = double(std::max<uint64_t>(rt_f, 1));
     const double rt_busy = double(g_prof_rt_busy_us.exchange(0, std::memory_order_relaxed)) * 1e-3 / div;
@@ -350,16 +433,22 @@ extern "C" void Jc2LogHeartbeatStats(uint64_t elapsed_s, uint64_t audout) {
     const double gt_frame = TicksToMs(g_prof_gt_frame_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const uint64_t gd_cnt = g_prof_gt_draw_cnt.exchange(0, std::memory_order_relaxed);
     const double gd_ms = TicksToMs(g_prof_gt_draw_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t wd_cnt = g_prof_wk_draw_cnt.exchange(0, std::memory_order_relaxed);
+    const double wd_ms = TicksToMs(g_prof_wk_draw_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const uint64_t gc_cnt = g_prof_gt_cb_cnt.exchange(0, std::memory_order_relaxed);
     const double gc_ms = TicksToMs(g_prof_gt_cb_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const double gcg_ms = TicksToMs(g_prof_gt_cb_guest_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t wc_cnt = g_prof_wk_cb_cnt.exchange(0, std::memory_order_relaxed);
+    const double wc_ms = TicksToMs(g_prof_wk_cb_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const double wcg_ms = TicksToMs(g_prof_wk_cb_guest_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const uint64_t gf_cnt = g_prof_gt_fw_cnt.exchange(0, std::memory_order_relaxed);
     const double gf_ms = TicksToMs(g_prof_gt_fw_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const double gsp_ms = TicksToMs(g_prof_gt_swap_pre_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const double gsq_ms = TicksToMs(g_prof_gt_swap_q_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     REXLOG_INFO(
-        "[perf2] gt_f={} gt_frame={:.1f}ms draw_hk={:.1f}ms({}) cb_hk={:.1f}ms({},g={:.1f}ms) fw_hk={:.1f}ms({}) swap_pre={:.1f}ms swap_q={:.1f}ms",
-        gt_f, gt_frame, gd_ms, gd_cnt, gc_ms, gc_cnt, gcg_ms, gf_ms, gf_cnt, gsp_ms, gsq_ms);
+        "[perf2] gt_f={} gt_frame={:.1f}ms draw_hk={:.1f}ms({})[wk={:.1f}ms({})] cb_hk={:.1f}ms({},g={:.1f}ms)[wk={:.1f}ms({},g={:.1f}ms)] fw_hk={:.1f}ms({}) swap_pre={:.1f}ms swap_q={:.1f}ms",
+        gt_f, gt_frame, gd_ms, gd_cnt, wd_ms, wd_cnt, gc_ms, gc_cnt, gcg_ms, wc_ms, wc_cnt, wcg_ms,
+        gf_ms, gf_cnt, gsp_ms, gsq_ms);
     const double cb_beg = TicksToMs(g_prof_cb_beg_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const double cb_end = TicksToMs(g_prof_cb_end_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const double cb_run = TicksToMs(g_prof_cb_run_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;

@@ -131,7 +131,12 @@ struct ExportTexUntilePush {
   uint32_t y_blocks;
   uint32_t dst_row_pitch;
   uint32_t flags;
+  uint32_t piece_count;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pieces[4][4];
 };
+static_assert(sizeof(ExportTexUntilePush) == 112);
 
 struct ExportTexPipelineState {
   std::unique_ptr<plume::RenderPipelineLayout> layout;
@@ -189,7 +194,7 @@ bool EnsureExportTexPipelineLocked() {
   exp.cs = CreateHostShader(device, blob, "export_tex_untile_cs");
   if (exp.layout && exp.cs) {
     exp.pipeline = device->createComputePipeline(plume::RenderComputePipelineDesc(
-        exp.layout.get(), exp.cs.get(), 8, 8, 1));
+        exp.layout.get(), exp.cs.get(), 32, 2, 1));
   }
   if (!exp.pipeline) {
     RGPU_WARN("Export texture untile compute pipeline creation failed; falling back to CPU wait");
@@ -270,16 +275,19 @@ bool UpdateTextureFromExportLocked(HostTexture &t, const TextureFetch &fetch,
   auto &exp = ExpTex();
   const uint32_t cur = s.frame;
 
-  // Determine whether the full range lives contiguously inside one memexport buffer.
+  // Determine whether the full range lives contiguously inside one memexport buffer,
+  // or across <= 4 pieces in the same memexport buffer (zero-copy direct read).
   bool single_contiguous = fully_covered && pieces[0].target_offset == 0;
-  if (single_contiguous) {
-    for (size_t i = 1; i < pieces.size(); ++i) {
-      if (pieces[i].slot != pieces[0].slot ||
-          pieces[i].target_offset != pieces[i - 1].target_offset + pieces[i - 1].size ||
-          pieces[i].src_offset != pieces[i - 1].src_offset + pieces[i - 1].size) {
-        single_contiguous = false;
-        break;
-      }
+  bool same_slot_direct = fully_covered && pieces.size() <= 4;
+  for (size_t i = 1; i < pieces.size(); ++i) {
+    if (pieces[i].slot != pieces[0].slot) {
+      single_contiguous = false;
+      same_slot_direct = false;
+      break;
+    }
+    if (pieces[i].target_offset != pieces[i - 1].target_offset + pieces[i - 1].size ||
+        pieces[i].src_offset != pieces[i - 1].src_offset + pieces[i - 1].size) {
+      single_contiguous = false;
     }
   }
 
@@ -290,11 +298,11 @@ bool UpdateTextureFromExportLocked(HostTexture &t, const TextureFetch &fetch,
   plume::RenderBuffer *touched_exports[kFramesInFlight] = {};
   uint32_t touched_count = 0;
 
-  if (single_contiguous) {
+  if (single_contiguous || same_slot_direct) {
     src_buf = GetMemExportBufferLocked(pieces[0].slot);
     if (!src_buf)
       return false;
-    src_base_offset = pieces[0].src_offset;
+    src_base_offset = single_contiguous ? pieces[0].src_offset : 0ull;
     src_idx = pieces[0].slot;
   } else {
     uint64_t &aused = exp.assembled_used[cur];
@@ -405,6 +413,15 @@ bool UpdateTextureFromExportLocked(HostTexture &t, const TextureFetch &fetch,
   push.y_blocks = layout.tail_y_blocks;
   push.dst_row_pitch = row_pitch;
   push.flags = (bpb_log2 & 7u) | ((fetch.Endian() & 3u) << 3) | (fetch.Tiled() ? (1u << 5) : 0u);
+  if (!single_contiguous && same_slot_direct) {
+    push.piece_count = uint32_t(pieces.size());
+    for (size_t i = 0; i < pieces.size(); ++i) {
+      push.pieces[i][0] = pieces[i].target_offset;
+      push.pieces[i][1] = pieces[i].target_offset + pieces[i].size;
+      push.pieces[i][2] = pieces[i].src_offset;
+      push.pieces[i][3] = 0u;
+    }
+  }
 
   static const uint32_t kProfileLabel = gpu_profile::Label("export texture untile");
   gpu_profile::Mark(s, kProfileLabel);
@@ -425,7 +442,7 @@ bool UpdateTextureFromExportLocked(HostTexture &t, const TextureFetch &fetch,
   cmd->setPipeline(exp.pipeline.get());
   cmd->setComputeDescriptorSet(exp.sets[src_idx][cur].get(), 0);
   cmd->setComputePushConstants(0, &push, 0, sizeof(push));
-  cmd->dispatch((words_per_row + 7u) / 8u, (blocks_h + 7u) / 8u, 1);
+  cmd->dispatch((words_per_row + 31u) / 32u, (blocks_h + 1u) / 2u, 1);
 
   const plume::RenderBufferBarrier copy_buf_barrier(dst_buf, plume::RenderBufferAccess::READ);
   const plume::RenderTextureBarrier copy_tex_barrier(t.texture.get(), plume::RenderTextureLayout::COPY_DEST);

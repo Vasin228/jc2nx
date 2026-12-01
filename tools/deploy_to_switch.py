@@ -68,7 +68,7 @@ def list_remote_dir(base: str, remote_dir: str) -> dict[str, int]:
         return {}
 
 
-def upload_autopilot(ip: str, port: int, game_data: Path | None, assets_only: bool = False):
+def upload_autopilot(ip: str, port: int, game_data: Path | None, assets_only: bool = False, force_shaders: bool = False):
     base = f'http://{ip}:{port}'
     if not assets_only:
         targets: list[tuple[Path, str, bool]] = []
@@ -81,7 +81,12 @@ def upload_autopilot(ip: str, port: int, game_data: Path | None, assets_only: bo
         for local_path, remote_path, check_hash in targets:
             if check_hash:
                 existing = list_remote_dir(base, str(Path(remote_path).parent).replace('\\', '/'))
-                if existing.get(local_path.name) == local_path.stat().st_size:
+                remote_size = existing.get(local_path.name, -1)
+                local_size = local_path.stat().st_size
+                if remote_path.endswith('deko3d_shaders_f0.bin') and not force_shaders and remote_size >= local_size:
+                    print(f'Preserving warm {remote_path} (remote={remote_size} >= local={local_size})', flush=True)
+                    continue
+                if remote_size == local_size:
                     encoded = urllib.parse.quote(remote_path, safe='/')
                     with urllib.request.urlopen(f'{base}/files/hash?path={encoded}', timeout=60) as resp:
                         info = json.loads(resp.read().decode('utf-8'))
@@ -150,6 +155,7 @@ def main():
     ap.add_argument('--port', type=int, default=0)
     ap.add_argument('--game-data', type=Path, default=None, help='Optional JC2 game directory to sync archives_xenon/ + sound/')
     ap.add_argument('--assets-only', action='store_true', help='Only sync --game-data assets without uploading NRO')
+    ap.add_argument('--force-shaders', action='store_true', help='Overwrite Switch deko3d_shaders_f0.bin even if remote is larger')
     args = ap.parse_args()
 
     if not args.ip:
@@ -165,7 +171,7 @@ def main():
         print(f'Local jc2.nro: {size_bytes:,} bytes | SHA256={local_sha.upper()}', flush=True)
 
     if args.mode == 'autopilot':
-        upload_autopilot(args.ip, args.port or 4150, args.game_data, args.assets_only)
+        upload_autopilot(args.ip, args.port or 4150, args.game_data, args.assets_only, args.force_shaders)
     else:
         upload_ftp(args.ip, args.port or 5000)
 

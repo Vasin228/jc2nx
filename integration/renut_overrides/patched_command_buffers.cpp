@@ -24,6 +24,11 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/sa2_line_compare.h"
+#include "renut_engine/gpu/sa2_setter_marks.h"
+#include <rex/cvar.h>
+
+REXCVAR_DECLARE(bool, sa2_renut_setter_marks);
+REXCVAR_DECLARE(bool, sa2_renut_setter_marks_check);
 
 namespace renut::gpu {
 
@@ -297,9 +302,9 @@ bool ChunkDiffers(const u8 *a, const u8 *b) {
 }
 
 // The chunks of 'device' that differ from 'shadow', which takes them.
-uint64_t ChangedChunks(const u8 *device, u8 *shadow) {
+uint64_t ChangedChunks(const u8 *device, u8 *shadow, uint64_t mask = kReadPlainChunks) {
   uint64_t changed = 0;
-  for (uint64_t rem = kReadPlainChunks; rem; rem &= rem - 1) {
+  for (uint64_t rem = mask & kReadPlainChunks; rem; rem &= rem - 1) {
     const u32 i = u32(std::countr_zero(rem));
     const u32 at = ChunkOffset(i), size = ChunkSize(i);
     const bool differs = size == kChunkBytes ? ChunkDiffers(device + at, shadow + at)
@@ -311,6 +316,10 @@ uint64_t ChangedChunks(const u8 *device, u8 *shadow) {
   }
   return changed;
 }
+
+static_assert(kFetchBegin == 18u * 64u && kFetchChunks == 12u &&
+              kTailBegin == sa2::renut::kMarkTailBegin && kPlainChunks == 56u);
+std::atomic<bool> g_cb_marks_disabled{false};
 
 // An op's state (Op::state) from the device.
 size_t CopyState(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty,
@@ -402,6 +411,9 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   DeviceRecording &set = *found_set;
   const uint64_t vs_dirty = u64(device->m_Pending[0]);
   const uint64_t ps_dirty = u64(device->m_Pending[1]);
+  const uint64_t p2 = u64(device->m_Pending[2]);
+  const uint64_t p3 = u64(device->m_Pending[3]);
+  const uint64_t p4 = u64(device->m_Pending[4]);
   set.vs |= vs_dirty;
   set.ps |= ps_dirty;
   for (auto &mask : device->m_Pending)
@@ -415,7 +427,31 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   // The first op of a buffer follows ops of other buffers: nothing known.
   const bool first = buffer.ops.size() == 1;
   const auto *bytes = reinterpret_cast<const u8 *>(device);
-  const uint64_t changed = ChangedChunks(bytes, set.shadow);
+  bool marks_active = false;
+  sa2::renut::ChunkBits m = sa2::renut::TakeCbMarks(device_va, marks_active);
+  static const bool use_marks = REXCVAR_GET(sa2_renut_setter_marks);
+  static const bool check_marks = REXCVAR_GET(sa2_renut_setter_marks_check);
+  uint64_t changed = 0;
+  if (!first && marks_active && use_marks && !g_cb_marks_disabled.load(std::memory_order_relaxed)) {
+    m = m | sa2::renut::TagChunks(p2, p3, p4) | sa2::renut::MarkBits(11992u, 4u) |
+        sa2::renut::MarkBits(12096u, 64u);
+    const uint64_t check_mask = ((m.w[0] >> 18) | (m.w[1] << 46)) & kReadPlainChunks;
+    changed = ChangedChunks(bytes, set.shadow, check_mask);
+    if (check_marks) {
+      static thread_local uint32_t t_check_seq = 0;
+      if ((++t_check_seq & 31u) == 0u) {
+        const uint64_t missed = ChangedChunks(bytes, set.shadow, kReadPlainChunks & ~check_mask);
+        if (missed != 0) {
+          RGPU_ERROR("[cmdbuf_marks] MISS dev=0x{:08X} missed=0x{:016X} check=0x{:016X}",
+                     device_va, missed, check_mask);
+          g_cb_marks_disabled.store(true, std::memory_order_relaxed);
+          changed |= missed;
+        }
+      }
+    }
+  } else {
+    changed = ChangedChunks(bytes, set.shadow);
+  }
   op.plain_dirty = first ? kReadPlainChunks : changed;
   op.vs_dirty = first ? ~uint64_t(0) : vs_dirty;
   op.ps_dirty = first ? ~uint64_t(0) : ps_dirty;
@@ -650,15 +686,16 @@ u32 RecordedOpCount(u32 device_va) {
 }
 
 void BeginRecording(u32 device_va, u32 command_buffer_va) {
+  sa2::renut::BeginCbMarks(device_va);
   std::lock_guard lock(g_record_mutex);
   FlushPending([command_buffer_va](const PendingVertices &p) {
     return p.command_buffer == command_buffer_va;
   });
   // A queued run may still hold the old recording.
   auto &slot = g_buffers[command_buffer_va];
-  g_record_generation.fetch_add(1, std::memory_order_acq_rel);  // banjo-nx: NewOp's per-thread lookups
   if (!slot || slot.use_count() > 1) {
     slot = NewBuffer();
+    g_record_generation.fetch_add(1, std::memory_order_acq_rel);  // banjo-nx: NewOp's per-thread lookups
   } else {
     slot->ops.clear();
     slot->arena.clear();
@@ -672,6 +709,8 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
     set.vs = u64(device->m_Pending[0]);
     set.ps = u64(device->m_Pending[1]);
   }
+  t_record_cache = {device_va, command_buffer_va,
+                    g_record_generation.load(std::memory_order_relaxed), slot.get(), &set};
 }
 
 void RecordDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {

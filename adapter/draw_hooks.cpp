@@ -81,9 +81,10 @@ REX_EXTERN(sub_82C76C38) {  // DrawVertices
       __imp__sub_82C76C38(ctx, base);
       return;
     }
+    const bool is_gt = timeshift::telemetry::t_is_game_thread;
     timeshift::telemetry::PerfScope draw_prof(
-        timeshift::telemetry::g_prof_gt_draw_ticks,
-        &timeshift::telemetry::g_prof_gt_draw_cnt);
+        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
+        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -95,9 +96,16 @@ REX_EXTERN(sub_82C76C38) {  // DrawVertices
       return;
     }
     const uint32_t prim = ctx.r4.u32, start = ctx.r5.u32, count = ctx.r6.u32;
-    timeshift::renderer::FlushPendingDraw(device);
+    const bool recording = renut::gpu::IsRecordingCommandBuffer(device);
+    if (recording) {
+      renut::gpu::FlushRecordedVertices(device);
+    } else {
+      timeshift::renderer::FlushPendingDraw(device);
+    }
     timeshift::renderer::DrawPrimitive(device, prim, start, count);
-    timeshift::renderer::ConsumeImmediatePending(device);
+    if (!recording) {
+      timeshift::renderer::ConsumeImmediatePending(device);
+    }
     static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
     if (!skip_orig) {
       __imp__sub_82C76C38(ctx, base);
@@ -116,9 +124,10 @@ REX_EXTERN(sub_82C77028) {  // DrawIndexedVertices
       __imp__sub_82C77028(ctx, base);
       return;
     }
+    const bool is_gt = timeshift::telemetry::t_is_game_thread;
     timeshift::telemetry::PerfScope draw_prof(
-        timeshift::telemetry::g_prof_gt_draw_ticks,
-        &timeshift::telemetry::g_prof_gt_draw_cnt);
+        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
+        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -131,9 +140,16 @@ REX_EXTERN(sub_82C77028) {  // DrawIndexedVertices
     }
     const uint32_t prim = ctx.r4.u32, start_idx = ctx.r6.u32, count = ctx.r7.u32;
     const int32_t base_vtx = ctx.r5.s32;
-    timeshift::renderer::FlushPendingDraw(device);
+    const bool recording = renut::gpu::IsRecordingCommandBuffer(device);
+    if (recording) {
+      renut::gpu::FlushRecordedVertices(device);
+    } else {
+      timeshift::renderer::FlushPendingDraw(device);
+    }
     timeshift::renderer::DrawIndexed(device, prim, base_vtx, start_idx, count);
-    timeshift::renderer::ConsumeImmediatePending(device);
+    if (!recording) {
+      timeshift::renderer::ConsumeImmediatePending(device);
+    }
     static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
     if (!skip_orig) {
       __imp__sub_82C77028(ctx, base);
@@ -152,9 +168,10 @@ REX_EXTERN(sub_82C76B98) {  // DrawIndexedVerticesUP
       __imp__sub_82C76B98(ctx, base);
       return;
     }
+    const bool is_gt = timeshift::telemetry::t_is_game_thread;
     timeshift::telemetry::PerfScope draw_prof(
-        timeshift::telemetry::g_prof_gt_draw_ticks,
-        &timeshift::telemetry::g_prof_gt_draw_cnt);
+        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
+        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -197,9 +214,11 @@ REX_EXTERN(sub_82C761E8) {  // BeginVertices
       __imp__sub_82C761E8(ctx, base);
       return;
     }
+    const bool is_gt = timeshift::telemetry::t_is_game_thread;
     timeshift::telemetry::PerfScope draw_prof(
-        timeshift::telemetry::g_prof_gt_draw_ticks,
-        &timeshift::telemetry::g_prof_gt_draw_cnt, !is_nested);
+        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
+        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt,
+        !is_nested);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, is_nested, owned);
     if (!owned) {
@@ -248,9 +267,11 @@ REX_EXTERN(sub_82C76680) {  // BeginIndexedVertices
       __imp__sub_82C76680(ctx, base);
       return;
     }
+    const bool is_gt = timeshift::telemetry::t_is_game_thread;
     timeshift::telemetry::PerfScope draw_prof(
-        timeshift::telemetry::g_prof_gt_draw_ticks,
-        &timeshift::telemetry::g_prof_gt_draw_cnt, !is_nested);
+        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
+        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt,
+        !is_nested);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, is_nested, owned);
     if (!owned) {
@@ -306,9 +327,10 @@ REX_EXTERN(sub_821D88F0) {  // ClearF
       __imp__sub_821D88F0(ctx, base);
       return;
     }
+    const bool is_gt = timeshift::telemetry::t_is_game_thread;
     timeshift::telemetry::PerfScope draw_prof(
-        timeshift::telemetry::g_prof_gt_draw_ticks,
-        &timeshift::telemetry::g_prof_gt_draw_cnt);
+        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
+        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -337,9 +359,10 @@ REX_EXTERN(sub_821CFDE8) {  // Resolve
       __imp__sub_821CFDE8(ctx, base);
       return;
     }
+    const bool is_gt = timeshift::telemetry::t_is_game_thread;
     timeshift::telemetry::PerfScope draw_prof(
-        timeshift::telemetry::g_prof_gt_draw_ticks,
-        &timeshift::telemetry::g_prof_gt_draw_cnt);
+        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
+        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -408,7 +431,7 @@ inline void ForwardAndMarkFixed(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
 inline void ForwardAndMarkAll(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
   const uint32_t device = ctx.r3.u32;
   fn(ctx, base);
-  if (device == sa2::renut::MarkedDevice()) {
+  if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
     sa2::renut::MarkAll();
   }
 }
@@ -454,7 +477,7 @@ REX_EXTERN(sub_821BF208) {
   __imp__sub_821BF208(ctx, base);
   if (stream < kJc2StreamMarks.size()) {
     sa2::renut::Mark(device, kJc2StreamMarks[stream]);
-  } else if (device == sa2::renut::MarkedDevice()) {
+  } else if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
     sa2::renut::MarkAll();
   }
 }
@@ -467,7 +490,7 @@ REX_EXTERN(sub_821C2838) {
   __imp__sub_821C2838(ctx, base);
   if (sampler < kJc2TexMarks.size()) {
     sa2::renut::Mark(device, kJc2TexMarks[sampler]);
-  } else if (device == sa2::renut::MarkedDevice()) {
+  } else if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
     sa2::renut::MarkAll();
   }
 }

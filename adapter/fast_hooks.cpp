@@ -8,8 +8,10 @@
 #include <rex/system/xobject.h>
 #include <rex/system/xthread.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 
 // Xbox 360 CRT memcpy (1,759 call sites in default.xex)
 // r3 = dst, r4 = src, r5 = size -> returns r3 (dst)
@@ -79,6 +81,96 @@ REX_EXTERN(__imp__sub_82C73140);  // ReleaseSemaphore
 REX_EXTERN(__imp__sub_82C73178);  // WaitForMultipleObjectsEx
 REX_EXTERN(__imp__sub_821B7BD0);  // WaitForSingleObjectEx
 REX_EXTERN(__imp__sub_82C71BE0);  // QueryPerformanceCounter (mftb)
+REX_EXTERN(__imp__XamInputGetState);
+
+// XInputSetState(user_index, X_INPUT_VIBRATION*)
+REX_EXTERN(sub_82C73268) {
+  const uint32_t user = ctx.r3.u32;
+  const uint32_t vib = ctx.r4.u32;
+  if (vib == 0u) {
+    ctx.r3.u64 = 87u;  // ERROR_BAD_ARGUMENTS
+    return;
+  }
+  ctx.r3.u64 = (user == 0u || (user & 0xFFu) == 0xFFu) ? 0u : 1167u;
+}
+
+// XInputGetState(user_index, X_INPUT_STATE*)
+// Caches port 0 state for 2ms (38,400 ticks at 19.2MHz) to avoid InputSystem::RefreshDevices() churn.
+REX_EXTERN(sub_82C73258) {
+  const uint32_t user = ctx.r3.u32;
+  const uint32_t out_ptr = ctx.r4.u32;
+  if (user != 0u && (user & 0xFFu) != 0xFFu) {
+    ctx.r3.u64 = 1167u;  // ERROR_DEVICE_NOT_CONNECTED
+    return;
+  }
+  if (out_ptr == 0u) {
+    ctx.r3.u64 = 0u;
+    ctx.r4.u64 = 1u;
+    ctx.r5.u64 = 0u;
+    __imp__XamInputGetState(ctx, base);
+    return;
+  }
+#if defined(__SWITCH__)
+  static Mutex s_pad_mtx = 0;
+  static uint8_t s_cached_state[16]{};
+  static uint32_t s_cached_rc = 0u;
+  static uint64_t s_cached_tick = 0ull;
+  mutexLock(&s_pad_mtx);
+  const uint64_t now = armGetSystemTick();
+  if (s_cached_tick == 0ull || (now - s_cached_tick) >= 153600ull) {
+    PPCContext call = ctx;
+    call.r3.u64 = 0u;
+    call.r4.u64 = 1u;
+    call.r5.u64 = out_ptr;
+    __imp__XamInputGetState(call, base);
+    s_cached_rc = call.r3.u32;
+    s_cached_tick = now;
+    if (s_cached_rc == 0u) {
+      std::memcpy(s_cached_state, base + out_ptr, sizeof(s_cached_state));
+    }
+    ctx.r3.u64 = s_cached_rc;
+    mutexUnlock(&s_pad_mtx);
+    return;
+  }
+  if (s_cached_rc == 0u) {
+    std::memcpy(base + out_ptr, s_cached_state, sizeof(s_cached_state));
+  }
+  ctx.r3.u64 = s_cached_rc;
+  mutexUnlock(&s_pad_mtx);
+#else
+  ctx.r3.u64 = 0u;
+  ctx.r4.u64 = 1u;
+  ctx.r5.u64 = out_ptr;
+  __imp__XamInputGetState(ctx, base);
+#endif
+}
+
+// Avalanche Engine guest spinlock acquire (r3 = uint32_t* lock_addr)
+REX_EXTERN(sub_829AF250) {
+  auto* p = reinterpret_cast<std::atomic<uint32_t>*>(base + ctx.r3.u32);
+  const uint32_t one_be = __builtin_bswap32(1u);
+  if (p->exchange(one_be, std::memory_order_acquire) == 0u) {
+    return;
+  }
+  uint32_t spins = 0u;
+  for (;;) {
+    while (p->load(std::memory_order_relaxed) != 0u) {
+      if (++spins < 32u) {
+        __asm__ __volatile__("yield");
+      } else {
+#if defined(__SWITCH__)
+        svcSleepThread(0);
+#else
+        std::this_thread::yield();
+#endif
+        spins = 0u;
+      }
+    }
+    if (p->exchange(one_be, std::memory_order_acquire) == 0u) {
+      return;
+    }
+  }
+}
 
 // ReleaseSemaphore(handle, count, prev_count)
 REX_EXTERN(sub_82C73140) {
@@ -249,6 +341,7 @@ inline void MaybeBoostWorkerPriority() {
 }
 
 void __wrap___imp__NtReleaseSemaphore(PPCContext& ctx, uint8_t* base) {
+  MaybeBoostWorkerPriority();
   const uint32_t h = ctx.r3.u32;
   if (jc2::fast_sync::IsFastHandle(h)) {
     g_fast_rs_hit.fetch_add(1u, std::memory_order_relaxed);
@@ -321,6 +414,7 @@ void __wrap___imp__NtWaitForSingleObjectEx(PPCContext& ctx, uint8_t* base) {
 }
 
 void __wrap___imp__NtWaitForMultipleObjectsEx(PPCContext& ctx, uint8_t* base) {
+  MaybeBoostWorkerPriority();
   const uint32_t count = ctx.r3.u32;
   const uint32_t handles_ptr = ctx.r4.u32;
   const uint32_t wait_type = ctx.r5.u32;

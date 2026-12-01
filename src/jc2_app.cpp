@@ -185,7 +185,7 @@ class Jc2SwitchApp : public rex::ReXApp {
     ApplyBootLogLevels();
     renut::gpu::ConfigureRuntime(config);
     timeshift::renderer::SetCoordinatedBackendActive(true);
-        REXLOG_INFO("[jc2] Stage 2B GPU Bringup Build p029-fast-sync (deko3d / ReNut)");
+    REXLOG_INFO("[jc2] Stage 2B GPU Bringup Build p030-clean (deko3d / ReNut)");
     std::fflush(stdout);
   }
 

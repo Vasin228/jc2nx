@@ -15,7 +15,7 @@ OUT_HEADER = ROOT / 'integration/include/export_tex_untile_cs.deko3d.h'
 
 GLSL_SOURCE = """#version 460
 // banjo-dk ubo=0x20 ssbo=0x3 tex=0
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 1) in;
 
 layout(binding = 0, std430) buffer type_RWByteAddressBuffer
 {
@@ -33,6 +33,10 @@ layout(std140, binding = 5) uniform type_ConstantBuffer_ExportTexUntilePush
     uint y_blocks;
     uint dst_row_pitch;
     uint flags;
+    uint piece_count;
+    uint pad0;
+    uint pad1;
+    uvec4 pieces[4];
 } g_Push;
 
 uint TiledOffset2D(uint x, uint y, uint pitch_blocks, uint log2_bpb)
@@ -92,7 +96,20 @@ void main()
     else
         guest_off = ((by * g_Push.pitch_blocks + bx) << bpb_log2) + sub_byte;
 
-    uint word = g_Buffers[0]._m0[(g_Push.src_offset + guest_off) >> 2];
+    uint src_byte = g_Push.src_offset + guest_off;
+    if (g_Push.piece_count > 0u)
+    {
+        uint target_off = g_Push.src_offset + guest_off;
+        for (uint i = 0u; i < g_Push.piece_count; ++i)
+        {
+            if (target_off >= g_Push.pieces[i].x && target_off < g_Push.pieces[i].y)
+            {
+                src_byte = g_Push.pieces[i].z + (target_off - g_Push.pieces[i].x);
+                break;
+            }
+        }
+    }
+    uint word = g_Buffers[0]._m0[src_byte >> 2];
     uint swapped = SwapWord(word, endian);
     uint dst_byte = g_Push.dst_offset + y * g_Push.dst_row_pitch + tx * 4u;
     g_Buffers[1]._m0[dst_byte >> 2] = swapped;
