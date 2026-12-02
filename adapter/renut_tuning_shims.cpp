@@ -71,6 +71,8 @@ REXCVAR_DEFINE_BOOL(jc2_perf_telemetry, true, "JC2/Perf",
                     "Enable per-draw and per-op CPU perf timing");
 REXCVAR_DEFINE_BOOL(jc2_verbose_log, false, "JC2/Diag",
                     "Enable periodic hot-path diagnostic logs");
+REXCVAR_DEFINE_INT32(jc2_trace_frame_n, 0, "JC2/Diag",
+                     "Enable 1-frame resolve/clear trace on frame N (0=off)");
 
 extern "C" const bool g_banjo_store_cards = false;
 extern "C" unsigned char g_rex_atomic_legacy_barrier = 0;
@@ -275,7 +277,13 @@ void CountBoolSpec(BoolSpecEvent) {}
 void ReportNvk() {}
 void BeforePipelineBind(plume::RenderPipeline*) {}
 int DiagBuildDelayMs() { return 0; }
-void ResolveTraceFrameStart() {}
+void ResolveTraceFrameStart() {
+  static uint32_t s_frame = 0;
+  const int32_t target = REXCVAR_GET(jc2_trace_frame_n);
+  const uint32_t cur = ++s_frame;
+  g_trace_frame.store(target > 0 && cur == static_cast<uint32_t>(target),
+                      std::memory_order_relaxed);
+}
 
 void BeforeDeviceCreated() {
 #if defined(PLUME_DEKO3D)

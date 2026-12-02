@@ -57,6 +57,7 @@ REXCVAR_DECLARE(bool, renut_skip_shadows);
 #include "jc2_memexport_tex.h"
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // banjo-nx (2026-10-17): Deko3DBindMemExport
+#include "shadow_depth_export_cs.deko3d.h"
 #endif
 #include "renut_engine/gpu/banjo_renut_record.h"  // banjo-nx (package 28b)
 #if defined(TIMESHIFT_RECOMP)
@@ -1232,7 +1233,9 @@ struct Targets {
 int Jc2ShadowMode();
 bool Jc2DiagDrawCountsOn();
 uint8_t SurfaceSrgbMaskLocked(HostSurface *const *colors, uint32_t color_count);
+bool PrepareResolveTargetForComputeReadLocked(u32 base_page, uint32_t &out_slot, uint32_t &out_w, uint32_t &out_h);
 namespace {
+u32 g_last_depth_resolve_page = 0;
 inline bool IsShadow1024DepthOnly(const Targets &t) {
   return !t.color_count && t.depth && t.depth->width == 1024u && t.depth->height == 1024u;
 }
@@ -4009,26 +4012,23 @@ ExportRead DrawNeedsExportFlush(const GuestDevice &device, const DrawCall &call,
         if (!pages[i])
           continue;
         if (u32 found_slots = PendingExportSlots(pages[i] << 12, sizes[i])) {
-          found_slots &= ~current;
-          if (found_slots) {
-            static std::vector<TextureExportPiece> exp_pieces;
-            bool exp_full = false;
-            uint64_t exp_seq = 0;
-            if (i == 0 && CanGpuUpdateTextureFromExport(tf) &&
-                CollectExportRangePieces(pages[i] << 12, sizes[i], exp_pieces, exp_full, exp_seq)) {
-              continue;
-            }
-            static uint32_t exp_tex_logged = 0;
-            if (exp_tex_logged++ < 6) {
-              u32 tw = 0, th = 0, td = 0;
-              tf.Size(tw, th, td);
-              RGPU_INFO("[exp_tex] slot={} i={} base={:08X} size={} {}x{}x{} fmt={} tiled={} endian={} signs=({},{},{},{})",
-                        slot_idx, i, pages[i] << 12, sizes[i], tw, th, td, u32(tf.Format()),
-                        tf.Tiled() ? 1 : 0, tf.Endian(),
-                        u32(tf.Sign(0)), u32(tf.Sign(1)), u32(tf.Sign(2)), u32(tf.Sign(3)));
-            }
-            return found(ExportRead::Texture, found_slots);
+          static std::vector<TextureExportPiece> exp_pieces;
+          bool exp_full = false;
+          uint64_t exp_seq = 0;
+          if (i == 0 && CanGpuUpdateTextureFromExport(tf) &&
+              CollectExportRangePieces(pages[i] << 12, sizes[i], exp_pieces, exp_full, exp_seq)) {
+            continue;
           }
+          static uint32_t exp_tex_logged = 0;
+          if (exp_tex_logged++ < 16) {
+            u32 tw = 0, th = 0, td = 0;
+            tf.Size(tw, th, td);
+            RGPU_INFO("[exp_tex] slot={} i={} base={:08X} size={} {}x{}x{} fmt={} tiled={} endian={} signs=({},{},{},{}) slots={:X}",
+                      slot_idx, i, pages[i] << 12, sizes[i], tw, th, td, u32(tf.Format()),
+                      tf.Tiled() ? 1 : 0, tf.Endian(),
+                      u32(tf.Sign(0)), u32(tf.Sign(1)), u32(tf.Sign(2)), u32(tf.Sign(3)), found_slots);
+          }
+          return found(ExportRead::Texture, found_slots);
         }
       }
     }
@@ -4299,6 +4299,122 @@ void FinishMemExportLocked(VideoState &s, const MemExportStream *streams, u32 co
   ++g_texture_epoch;
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
+}
+
+bool TryShadowDepthExportLocked(VideoState &s, const ShaderRecord &vs, const MemExportStream *exports,
+                                u32 export_count) {
+#if defined(PLUME_DEKO3D)
+  if (!IsDeko3D() || vs.hash != 0x7E0105608F89A307ull || export_count != 1 ||
+      exports[0].size != 1024u * 1024u * 2u || g_last_depth_resolve_page == 0 ||
+      !s.target_readback_layout) {
+    return false;
+  }
+#if defined(TIMESHIFT_RECOMP)
+  if (Jc2ShadowMode() == 1 && (render_thread::FramesDone() & 1u) == 1u)
+    return true;
+#endif
+  uint32_t src_slot = kInvalidDescriptor;
+  uint32_t src_w = 0;
+  uint32_t src_h = 0;
+  if (!PrepareResolveTargetForComputeReadLocked(g_last_depth_resolve_page, src_slot, src_w, src_h) ||
+      src_w != 1024u || src_h != 1024u) {
+    return false;
+  }
+
+  struct ShadowExportState {
+    std::unique_ptr<plume::RenderShader> cs;
+    std::unique_ptr<plume::RenderPipeline> pipeline;
+    std::unique_ptr<plume::RenderDescriptorSet> sets[kFramesInFlight];
+    plume::RenderBuffer *set_bufs[kFramesInFlight] = {};
+    bool init_failed = false;
+  };
+  static ShadowExportState st;
+  if (st.init_failed)
+    return false;
+  if (!st.pipeline) {
+    HostShaderBlob blob{};
+    blob.deko3d = g_shadow_depth_export_cs_deko3d;
+    blob.deko3d_size = sizeof(g_shadow_depth_export_cs_deko3d);
+    st.cs = CreateHostShader(s.device.get(), blob, "shadow_depth_export_cs");
+    if (st.cs) {
+      st.pipeline = s.device->createComputePipeline(
+          plume::RenderComputePipelineDesc(s.target_readback_layout.get(), st.cs.get(), 32, 2, 1));
+    }
+    if (!st.pipeline) {
+      st.init_failed = true;
+      RGPU_WARN("[shadow_export_cs] pipeline init failed; falling back to vfetch");
+      return false;
+    }
+  }
+
+  const uint64_t used = g_exports[s.frame].used;
+  const u32 offset = u32(used);
+  const uint64_t total = used + ((exports[0].size + 255u) & ~255u);
+  g_memexport_high_water = std::max(g_memexport_high_water, total);
+  const uint64_t alloc_size = std::max(total, g_memexport_high_water);
+  plume::RenderBuffer *buffer = MemExportBufferLocked(s, alloc_size);
+  if (!buffer || !EnsureBuffer(s.memexport_readback[s.frame], s.memexport_readback_capacity[s.frame],
+                               alloc_size, plume::RenderBufferDesc::ReadbackBuffer(0),
+                               "renut memexport readback")) {
+    return false;
+  }
+
+  if (!st.sets[s.frame] || st.set_bufs[s.frame] != buffer) {
+    if (st.sets[s.frame])
+      Video::RetireLocked(std::move(st.sets[s.frame]));
+    st.sets[s.frame] = detail::CreateTargetReadbackSet(s);
+    if (!st.sets[s.frame]) {
+      st.set_bufs[s.frame] = nullptr;
+      return false;
+    }
+    st.sets[s.frame]->setBuffer(0, buffer);
+    st.set_bufs[s.frame] = buffer;
+  }
+
+  struct ShadowExportPush {
+    uint32_t texture_index;
+    uint32_t dst_offset;
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+  };
+  static_assert(sizeof(ShadowExportPush) == 32);
+
+  plume::RenderCommandList *cmd = s.command_list;
+  g_bound.framebuffer = nullptr;
+  cmd->barriers(plume::RenderBarrierStage::COMPUTE,
+                plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
+  cmd->setComputePipelineLayout(s.target_readback_layout.get());
+  cmd->setPipeline(st.pipeline.get());
+  cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
+  cmd->setComputeDescriptorSet(st.sets[s.frame].get(), 1);
+  ShadowExportPush push{src_slot, offset, 1024u, 1024u, 1u, 0u, 0u, 0u};
+  cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+  cmd->dispatch(1024u / 64u, 1024u / 2u, 1u);
+  g_bound.pipeline = nullptr;
+  g_bound.framebuffer = nullptr;
+  g_bound.memexport = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+
+  FinishMemExportLocked(s, exports, 1, &offset);
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    RGPU_INFO("[shadow_export_cs] active page={:05X} slot={} base={:08X} size={}",
+              g_last_depth_resolve_page, src_slot, exports[0].base, exports[0].size);
+  }
+  return true;
+#else
+  (void)s;
+  (void)vs;
+  (void)exports;
+  (void)export_count;
+  return false;
+#endif
 }
 
 // Brings the pending exports of 'slots' to guest memory, with those of every
@@ -4755,6 +4871,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     return false;
   }
   SyncBound(s);
+
+  if (TryShadowDepthExportLocked(s, *vs, exports, export_count))
+    return true;
 
   plume::RenderShader *host_vs = GetHostShader(vs);
   if (!host_vs) {
@@ -6996,6 +7115,9 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           banjo::renut_gpu::CountSkippedResolve(true);
         } else {
           const bool handed = HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words);
+          if (handed && words == 0 && dest->host_format == plume::RenderFormat::R32_FLOAT) {
+            g_last_depth_resolve_page = dest->desc[1] >> 12;
+          }
           if (handed || ResolveDepth(surface, dest, src, dest_x, dest_y, words)) {
             dest->resolve_signature = sig;
             dest->words_current = words;

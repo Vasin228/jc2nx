@@ -29,6 +29,7 @@
 | Part 6 | Hook/Sync/Transition Bugfixes & Audio Diag (`p037-bugfixes`) | Verified on Hardware | `jc2.nro` `76,970,181` B (`52` strong hooks); hooked `SetRenderTarget` (`sub_821BFAC8`), fixed mixed `WaitAll` hang + `TexturesReuse` layout transitions; `[aud-diag]` proved JC2/XMA2 outputs real audio (`1024/1536` nonzero, `max_abs=0.369551`) while `SwitchAudoutDriver` writes zeros |
 | Part 6 | Shared-Surface Hardware sRGB Fix (`p038-srgb-fix`) | Verified on Hardware | `jc2.nro` `76,974,277` B (`52` strong hooks); shared `R8G8B8A8_UNORM` target + generation-tracked `R8G8B8A8_TYPELESS` RT view + resolved-RT sRGB decode (`FetchHasGammaSign`), `jc2_srgb_rt=true`, `mode=3`, `gamma=100`; bright 3D + crisp 2D menus/HUD (`0` errors) |
 | Part 6 | Foreground/Distance sRGB Balance (`p039-srgb-balance`) | Verified on Hardware | `jc2.nro` `76,974,277` B (`52` strong hooks); `jc2_srgb_textures_mode=0` default eliminates `BC1/2/3/7` foreground darkening while keeping sRGB RTs (`jc2_srgb_rt=true`, `gamma=100`); balanced near/far lighting + crisp 2D (`0` errors) |
+| Part 6 | GPU Compute Shadow Depth Export & Streaming Fix (`p040-shadow-fix`) | Verified on Hardware | `jc2.nro` `76,986,565` B (`52` strong hooks); `shadow_depth_export_cs` reads resolved `1024x1024` `R32_FLOAT` depth (`40C31A9C`) directly on GPU and writes tiled `k8in16` memexport (`2 MB`), fixing sharp near/far shadow cutoff; `DrawNeedsExportFlush` + `kSampleProbes=64` + `content_hash=0` fix terrain streaming patches; `Full` (`26.6 FPS`, `22.3ms` GPU) & `Off` (`26.7 FPS`, `20.6ms` GPU) verified (`0` errors) |
 
 *(Parts 1–4 archived in [MODLOG_ARCHIVE_p001_p015.md](MODLOG_ARCHIVE_p001_p015.md).)*
 
@@ -271,5 +272,18 @@
   - **Build & Switch Verification (`p039-srgb-balance`, `546` log lines, `0` errors)**:
     - `jc2.elf`: `2026-12-02 12:03:47`, `335,358,496` B (`SHA256=AC11BD9C026176A8B184742272A422C8C164575F71FE7297AE253E793F792480`), `52` strong hooks (`0` foreign).
     - `jc2.nro`: `2026-12-02 12:03:47`, `76,974,277` B (`SHA256=B09E6CB99BC479FF3450C1E0AECC1EC850B892887E8FF8A0CD555670D7CF7B75`), `100%` verified on Switch; `p039_menu.jpg` (`30.0 FPS`) and `p039_3d.jpg` show evenly lit near foreground + distant mountains + intact 2D HUD.
-- **Next (`p040`)**:
+- **`p040-shadow-fix` (GPU Compute Shadow Depth Export & Terrain Streaming Fix)**:
+  - **Root Cause**:
+    1. **Sharp light-to-dark shadow boundary**: `ResolveStateLocked` handed off all three `1024x1024` shadow cascade depth resolves (`40336D90` -> `40C31A9C`, `page=10771`, `R32_FLOAT`) with `words=0` (`DepthWordsLazyOn()`), leaving guest RAM zeroed. `VS 7E0105608F89A307` (`vfetch` slot 95) therefore read zeros from guest RAM and exported an all-zero `2,097,152`-byte shadow slice.
+    2. **Parachute terrain/water streaming patches**: `DrawNeedsExportFlush` stripped `found_slots &= ~current` before `CollectExportRangePieces`, and `SampleHash` (`kSampleProbes=8`) / stale `t.content_hash` in `UpdateTextureFromExportLocked` missed partial/sparse terrain updates.
+  - **Fix**:
+    - Added `tools/build_shadow_export_cs.py` + `integration/include/shadow_depth_export_cs.deko3d.h` (`BDK3` compute shader, `local_size=(32,2,1)`) that reads `sampler2D` (`R32_FLOAT`) and writes bit-exact Xbox 360 tiled 16-bit (`k8in16`) depth into `s.memexport_buffer[s.frame]`.
+    - Exported `PrepareResolveTargetForComputeReadLocked` in `patched_textures.cpp` (with `COMPUTE` `SHADER_READ` barrier), tracked `g_last_depth_resolve_page` in `ResolveStateLocked`, and wired `TryShadowDepthExportLocked` into `DrawStateLocked` (including `Half` shadow mode odd-frame skip).
+    - Removed `found_slots &= ~current` before `CollectExportRangePieces` in `patched_draw.cpp`, raised `kSampleProbes` to `64`, and added `t.content_hash = 0;` in `UpdateTextureFromExportLocked` (`patched_textures.cpp`).
+    - Added `jc2_trace_frame_n` CVar (default `0`, zero overhead) in `adapter/renut_tuning_shims.cpp` and bumped banners to `p040-shadow-fix`.
+  - **Build & Switch Verification (`p040-shadow-fix`, `519` log lines, `0` errors)**:
+    - `jc2.elf`: `2026-12-02 14:20:14`, `335,435,664` B (`SHA256=1E65FD35D36F75DF33CBD54CC366D634A4DD3FB74CE48378CFA73150F83F39EF`), `52` strong hooks (`0` foreign).
+    - `jc2.nro`: `2026-12-02 14:20:14`, `76,986,565` B (`SHA256=82452680FD91624010910BEA947B8491FCCAA7D4B79CC68F9E75E1ACEF860383`), `100%` verified on Switch.
+    - Log confirmed `[shadow_export_cs] active page=10771 slot=5 base=10171000 size=2097152` with `0` errors; `Full` (`540p`, `26.6 FPS`, `GPU 22.3 ms`) renders crisp real-time cascade shadows with zero dark cutoff box, and `Off` (`540p`, `26.7 FPS`, `GPU 20.6 ms`) renders cleanly with dynamic shadows disabled.
+- **Next (`p041`)**:
   1. Address remaining visual/audio backlog: black helicopter, dark/missing textures under stairs, parachute terrain LOD jitter, tank flicker, and silent `audout`.

@@ -644,7 +644,7 @@ void KnowGuestExtent(const TextureFetch &fetch, HostTexture &t) {
 
 // The ends SampleHash reads of a region, and the spans between them.
 constexpr uint32_t kSampleEndBytes = 256;
-constexpr uint32_t kSampleProbes = 8;
+constexpr uint32_t kSampleProbes = 64;
 constexpr uint32_t kSampleProbeBytes = 64;
 
 // Cheap content fingerprint of a tiled texture: the first and last 256 bytes
@@ -1943,6 +1943,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         } else if (UpdateTextureFromExportLocked(t, fetch, pages[0] << 12, sizes[0], exp_pieces,
                                                  exp_full)) {
           done_seq = exp_seq;
+          t.content_hash = 0;
           t.uploaded = true;
           t.resolve_signature = 0;
           t.checked_frame = g_frame;
@@ -2684,5 +2685,23 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale, b
 }
 
 } // namespace
+
+bool PrepareResolveTargetForComputeReadLocked(u32 base_page, uint32_t &out_slot, uint32_t &out_w, uint32_t &out_h) {
+  auto it = g_resolve_targets.find(base_page);
+  if (it == g_resolve_targets.end())
+    return false;
+  HostTexture *t = it->second;
+  if (!t || !t->texture || t->slot == kInvalidDescriptor)
+    return false;
+  if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
+    cmd->barriers(plume::RenderBarrierStage::COMPUTE,
+                  plume::RenderTextureBarrier(t->texture.get(), plume::RenderTextureLayout::SHADER_READ));
+    t->layout = plume::RenderTextureLayout::SHADER_READ;
+  }
+  out_slot = t->slot;
+  out_w = t->width;
+  out_h = t->height;
+  return true;
+}
 
 } // namespace renut::gpu

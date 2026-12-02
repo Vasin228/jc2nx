@@ -7,7 +7,7 @@
 
 ---
 
-## Current Status (`p039-srgb-balance`)
+## Current Status (`p040-shadow-fix`)
 
 | Subsystem | Progress | Notes |
 |---|---|---|
