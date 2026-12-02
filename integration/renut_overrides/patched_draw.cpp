@@ -5018,22 +5018,24 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       std::memcpy(sc.texture_indices, treuse.indices, sizeof(sc.texture_indices));
       std::memcpy(sc.sampler_indices, treuse.samplers, sizeof(sc.sampler_indices));
     }
-    if (targets_verify) {
-      for (u32 bits = texture_mask; bits; bits &= bits - 1) {
-        const u32 r = u32(std::countr_zero(bits));
-        const BindEffects &fx = treuse.fx[r];
-        for (HostTexture *tex : fx.transition)
-          if (tex)
-            TransitionTextureLocked(tex, plume::RenderTextureLayout::SHADER_READ);
-        if (fx.handover_surface)
-          TransitionSurfaceLocked(fx.handover_surface, plume::RenderTextureLayout::SHADER_READ);
-        if (fx.handover_image)
-          TransitionDepthImageLocked(*fx.handover_image, plume::RenderTextureLayout::SHADER_READ);
+    for (u32 bits = texture_mask; bits; bits &= bits - 1) {
+      const u32 r = u32(std::countr_zero(bits));
+      const BindEffects &fx = treuse.fx[r];
+      for (HostTexture *tex : fx.transition)
+        if (tex)
+          TransitionTextureLocked(tex, plume::RenderTextureLayout::SHADER_READ);
+      if (fx.handover_surface)
+        TransitionSurfaceLocked(fx.handover_surface, plume::RenderTextureLayout::SHADER_READ);
+      if (fx.handover_image)
+        TransitionDepthImageLocked(*fx.handover_image, plume::RenderTextureLayout::SHADER_READ);
+      if (targets_verify) {
         if (fx.float_sampled)
           banjo::renut_gpu::CountDepthFloatSampled();
         if (fx.words_viewed)
           banjo::renut_gpu::CountDepthWords(true);
       }
+    }
+    if (targets_verify) {
       SharedConstants made{};
       FillTextures(device, texture_mask, made);
       if (std::memcmp(made.texture_indices, sc.texture_indices, sizeof(sc.texture_indices)) != 0 ||

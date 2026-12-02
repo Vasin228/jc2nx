@@ -26,6 +26,7 @@
 | Part 6 | Async RAM Log & `SetTexture` HLE (`p035-async-log-cpu`) | Verified on Hardware | `jc2.nro` `87,259,333` B (`51` strong hooks); fixed `p034` `6 FPS` SD-flush freeze via `Jc2RamLogSink` (UI-thread 2s flush + `jc2_verbose_log` spam gating), native `SetTexture` (`sub_821C2838`) HLE (`0.92->0.45ms`, `>2x`), atomic `Jc2ShadowMode()`, `4096`-slot tex memo, full `jc2_perf_telemetry` gating; **`25.1-26.0 FPS` (`38.5-39.9ms`, `0` SD stalls, `0` errors)** |
 | Part 6 | Offline Shader Variant Precompilation (`p035-shaders-precomp`) | Verified on Hardware | `tools/precompile_jc2_variants.py`: precompiled `7,673` `DKSH` variants (`1,549` reused + `6,124` new via `uam-host`, `0` fails, `max_scratch=0`) into `deko3d_shaders_f0.bin` (`50,122,180` B); **`7,673` variants loaded on Switch, `0` runtime `uam` compiles** |
 | Part 6 | ARM64 Guest Codegen Opt & Strict-Aliasing Fix (`p036-codegen-opt`) | Verified on Hardware | `jc2.nro` `76,966,085` B (**`-10.3` MB** vs `p035`, `51` strong hooks); 11 `sa2-nx` guest codegen passes + `-ffp-contract=off -fno-strict-aliasing`; stock docked `540p+NoShadow` steady-state `[fps-1s]`: **`25.8–26.2 FPS`** (`38.2–38.8ms`, max `40.9–43.3ms`), `720p Full`: `25.0–25.5 FPS` (`0` errors, `0` runtime `uam` compiles) |
+| Part 6 | Hook/Sync/Transition Bugfixes & Audio Diag (`p037-bugfixes`) | Verified on Hardware | `jc2.nro` `76,970,181` B (`52` strong hooks); hooked `SetRenderTarget` (`sub_821BFAC8`), fixed mixed `WaitAll` hang + `TexturesReuse` layout transitions; `[aud-diag]` proved JC2/XMA2 outputs real audio (`1024/1536` nonzero, `max_abs=0.369551`) while `SwitchAudoutDriver` writes zeros |
 
 *(Parts 1–4 archived in [MODLOG_ARCHIVE_p001_p015.md](MODLOG_ARCHIVE_p001_p015.md).)*
 
@@ -244,3 +245,12 @@
     - **Takeaway**: Shrinking guest code by `10.3 MB` (`-11.8%`) trimmed `~0.5ms` avg (`~3–4ms` max spikes) at stock `1020 MHz`, confirming stock `30 FPS` requires either LTO / worker-audio thread trimming + `540p` tuning, or OC clocks.
 - **Next (`p037`)**:
   1. Choose between deeper stock perf (LTO + worker/audio thread trimming) or visual/audio bug backlog (black helicopter, under-stairs textures, parachute terrain LOD jitter, tank flicker, silent `audout`).
+- **`p037-bugfixes` (Hook/Sync/Renderer Bugfixes & Audio Diagnostic)**:
+  - **Bug Fixes**: Hooked missing `D3DDevice_SetRenderTarget` (`sub_821BFAC8`) in `adapter/draw_hooks.cpp` (`REQUIRED_JC2_HOOKS` `51 -> 52`); fixed mixed fast+kernel `NtWaitForMultipleObjectsEx` `WaitAll` (`wait_type == 0`) infinite sleep in `adapter/fast_sync.h` (`IsSignaledFast`) + `adapter/fast_hooks.cpp`; moved `TexturesReuse` texture/surface/depth layout transitions outside `if (targets_verify)` in `integration/renut_overrides/patched_draw.cpp`.
+  - **Audio Diagnostic (`adapter/fast_hooks.cpp`, `tools/build_switch_app.py`)**: Wrapped `XAudioSubmitRenderDriverFrame` and `XMAEnableContext` (`-Wl,--wrap=`). Switch run proved JC2 + `XmaDecoder` produce real audio (`XAudioSubmit #1000: nonzero=1024/1536 max_abs=0.003829`, `#3000: ptr=0x7006E730 nonzero=1024/1536 max_abs=0.369551`), whereas `SwitchAudoutDriver` in `rexglue-sdk` reports `nonzero_values=0 peak_s16=0` — isolating the silent-audio bug to `SwitchAudoutDriver::ConvertAndQueue`.
+  - **Build & Switch Verification (`p037-bugfixes`, `506` log lines, `0` errors)**:
+    - `jc2.elf`: `2026-12-02 11:00:03`, `335,168,104` B (`SHA256=9DAA7B0D036D53AD615FBCD0CB68FD0B95EE715600B56B19B206DAC4E5DBCFA0`), `52` strong hooks (`0` foreign).
+    - `jc2.nro`: `2026-12-02 11:00:04`, `76,970,181` B (`SHA256=FEA01DC5086D26C812E803DE86A8E943877D7D3972D9BAE72752C0110280FAA5`), `100%` verified on Switch.
+    - `jc2_srgb_textures_mode=3` + `jc2_output_gamma_pct=100`: 2D title intact (`30.0 FPS`), 3D shaded scene too dark without output gamma (`25.7 FPS`); user `jc2.toml` restored.
+- **Next (`p038`)**:
+  1. Fix `SwitchAudoutDriver::ConvertAndQueue` silence (or route `XAudioSubmitRenderDriverFrame` directly to Switch `audout` with `max_abs > 0`) and test visual fixes (black helicopter, under-stairs textures).

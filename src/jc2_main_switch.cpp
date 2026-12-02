@@ -283,7 +283,7 @@ int main(int argc, char* argv[]) {
     setvbuf(stderr, nullptr, _IONBF, 0);
   }
 
-  std::printf("=== Just Cause 2 Switch (p036-codegen-opt) ===\n");
+  std::printf("=== Just Cause 2 Switch (p037-bugfixes) ===\n");
   std::fflush(stdout);
 
   static char default_arg0[] = "jc2";

@@ -594,6 +594,7 @@ JC2_MARK_FIXED_HOOK(sub_821BF730, kJc2BitsViewport, vp_cnt)                     
 JC2_MARK_FIXED_HOOK(sub_821BFA38, kJc2BitsScissor, sc_cnt)                       // SetScissorRect
 
 JC2_MARK_ALL_HOOK(sub_821C00F0)  // SetRenderTargets
+JC2_MARK_ALL_HOOK(sub_821BFAC8)  // SetRenderTarget
 JC2_MARK_ALL_HOOK(sub_821BFE18)  // SetDepthStencilSurface
 JC2_MARK_ALL_HOOK(sub_821BDB10)  // SetRenderTarget helper
 JC2_MARK_ALL_HOOK(sub_821BD570)  // SetDepthStencil helper

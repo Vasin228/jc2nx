@@ -10,6 +10,7 @@
 #include <rex/system/xthread.h>
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -525,6 +526,8 @@ void __real___imp__NtReleaseSemaphore(PPCContext& ctx, uint8_t* base);
 void __real___imp__NtWaitForSingleObjectEx(PPCContext& ctx, uint8_t* base);
 void __real___imp__NtWaitForMultipleObjectsEx(PPCContext& ctx, uint8_t* base);
 void __real___imp__NtClose(PPCContext& ctx, uint8_t* base);
+void __real___imp__XAudioSubmitRenderDriverFrame(PPCContext& ctx, uint8_t* base);
+void __real___imp__XMAEnableContext(PPCContext& ctx, uint8_t* base);
 
 void __wrap___imp__NtCreateEvent(PPCContext& ctx, uint8_t* base) {
   const uint32_t obj_attr = ctx.r4.u32;
@@ -749,6 +752,37 @@ void __wrap___imp__NtWaitForMultipleObjectsEx(PPCContext& ctx, uint8_t* base) {
           }
         }
       }
+    } else {
+      bool all_fast_ok = true;
+      for (uint32_t i = 0u; i < count; ++i) {
+        if (jc2::fast_sync::IsFastHandle(handles[i]) &&
+            !jc2::fast_sync::IsSignaledFast(handles[i])) {
+          all_fast_ok = false;
+          break;
+        }
+      }
+      if (all_fast_ok) {
+        bool all_krnl_ok = true;
+        for (uint32_t i = 0u; i < count; ++i) {
+          if (!jc2::fast_sync::IsFastHandle(handles[i])) {
+            auto obj = obj_table ? obj_table->LookupObject<rex::system::XObject>(handles[i]) : nullptr;
+            uint64_t zero = 0ull;
+            if (!obj || obj->Wait(3, 1, 0, &zero) != 0u) {
+              all_krnl_ok = false;
+              break;
+            }
+          }
+        }
+        if (all_krnl_ok) {
+          for (uint32_t i = 0u; i < count; ++i) {
+            if (jc2::fast_sync::IsFastHandle(handles[i])) {
+              jc2::fast_sync::TryAcquireFastZero(handles[i]);
+            }
+          }
+          ctx.r3.u64 = jc2::fast_sync::kStatusSuccess;
+          return;
+        }
+      }
     }
     if (has_timeout && (rel_ns == 0ull || armGetSystemTick() >= deadline)) {
       ctx.r3.u64 = jc2::fast_sync::kStatusTimeout;
@@ -766,6 +800,51 @@ void __wrap___imp__NtClose(PPCContext& ctx, uint8_t* base) {
     return;
   }
   __real___imp__NtClose(ctx, base);
+}
+
+void __wrap___imp__XAudioSubmitRenderDriverFrame(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<uint64_t> s_xa_submits{0};
+  const uint64_t n = s_xa_submits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  if (n == 1u || n == 200u || n == 1000u || n == 3000u) {
+    const uint32_t dev = ctx.r3.u32;
+    const uint32_t ptr = ctx.r4.u32;
+    uint32_t nonzero = 0u;
+    float max_abs = 0.0f;
+    if (ptr != 0u) {
+      for (uint32_t i = 0u; i < 1536u; ++i) {
+        uint32_t be_u = 0u;
+        std::memcpy(&be_u, base + ptr + i * 4u, sizeof(be_u));
+        const float f = std::bit_cast<float>(__builtin_bswap32(be_u));
+        if (f != 0.0f) {
+          ++nonzero;
+          const float af = f < 0.0f ? -f : f;
+          if (af > max_abs) max_abs = af;
+        }
+      }
+    }
+    REXLOG_INFO("[aud-diag] XAudioSubmit #{}: dev=0x{:08X} ptr=0x{:08X} nonzero={}/1536 max_abs={:.6f}",
+                n, dev, ptr, nonzero, max_abs);
+  }
+  __real___imp__XAudioSubmitRenderDriverFrame(ctx, base);
+}
+
+void __wrap___imp__XMAEnableContext(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<uint64_t> s_xma_enables{0};
+  const uint64_t n = s_xma_enables.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  if (n <= 5u || n == 500u) {
+    const uint32_t ctx_va = ctx.r3.u32;
+    uint32_t w[6]{};
+    if (ctx_va != 0u) {
+      for (uint32_t i = 0u; i < 6u; ++i) {
+        uint32_t be_w = 0u;
+        std::memcpy(&be_w, base + ctx_va + i * 4u, sizeof(be_w));
+        w[i] = __builtin_bswap32(be_w);
+      }
+    }
+    REXLOG_INFO("[aud-diag] XMAEnable #{}: ctx=0x{:08X} w=[{:08X} {:08X} {:08X} {:08X} {:08X} {:08X}]",
+                n, ctx_va, w[0], w[1], w[2], w[3], w[4], w[5]);
+  }
+  __real___imp__XMAEnableContext(ctx, base);
 }
 
 void Jc2LogPerf5b(double gt_div) {

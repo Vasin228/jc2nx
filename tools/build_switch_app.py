@@ -59,7 +59,7 @@ REQUIRED_JC2_HOOKS = {
     # Stage 2 D3D9 state setters + marks
     'sub_821C4E50', 'sub_821BF328', 'sub_821BF208', 'sub_821C2838',
     'sub_821C4A78', 'sub_821C4C80', 'sub_821BF730', 'sub_821BFA38',
-    'sub_821C00F0', 'sub_821BFE18', 'sub_821BDB10', 'sub_821BD570',
+    'sub_821C00F0', 'sub_821BFAC8', 'sub_821BFE18', 'sub_821BDB10', 'sub_821BD570',
 }
 
 
@@ -316,6 +316,7 @@ def detect_wrap_flags(archives_and_objs: list[Path]) -> list[str]:
         '__imp__NtCreateSemaphore', '__imp__NtReleaseSemaphore',
         '__imp__NtWaitForSingleObjectEx', '__imp__NtWaitForMultipleObjectsEx',
         '__imp__NtClose',
+        '__imp__XAudioSubmitRenderDriverFrame', '__imp__XMAEnableContext',
     )
     wraps = []
     for sym in wrap_candidates:

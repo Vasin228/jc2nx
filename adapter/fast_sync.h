@@ -371,6 +371,16 @@ inline uint32_t TryAcquireFastZero(uint32_t h) noexcept {
   return ok ? kStatusSuccess : kStatusTimeout;
 }
 
+inline bool IsSignaledFast(uint32_t h) noexcept {
+  const uint32_t idx = SlotIndex(h);
+  const uint32_t gen = HandleGen(h);
+  FastSyncSlot& s = g_slots[idx];
+  mutexLock(&s.mtx);
+  const bool ok = (s.kind != SyncKind::kFree && (s.gen & 0xFFFu) == gen && IsSignaledLocked(s));
+  mutexUnlock(&s.mtx);
+  return ok;
+}
+
 inline uint32_t WaitMultipleAllFast(uint8_t* base, uint32_t count, const uint32_t* handles,
                                     uint32_t wait_type, uint32_t timeout_ptr) noexcept {
   bool has_timeout = false;
