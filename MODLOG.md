@@ -30,6 +30,7 @@
 | Part 6 | Shared-Surface Hardware sRGB Fix (`p038-srgb-fix`) | Verified on Hardware | `jc2.nro` `76,974,277` B (`52` strong hooks); shared `R8G8B8A8_UNORM` target + generation-tracked `R8G8B8A8_TYPELESS` RT view + resolved-RT sRGB decode (`FetchHasGammaSign`), `jc2_srgb_rt=true`, `mode=3`, `gamma=100`; bright 3D + crisp 2D menus/HUD (`0` errors) |
 | Part 6 | Foreground/Distance sRGB Balance (`p039-srgb-balance`) | Verified on Hardware | `jc2.nro` `76,974,277` B (`52` strong hooks); `jc2_srgb_textures_mode=0` default eliminates `BC1/2/3/7` foreground darkening while keeping sRGB RTs (`jc2_srgb_rt=true`, `gamma=100`); balanced near/far lighting + crisp 2D (`0` errors) |
 | Part 6 | GPU Compute Shadow Depth Export & Streaming Fix (`p040-shadow-fix`) | Verified on Hardware | `jc2.nro` `76,986,565` B (`52` strong hooks); `shadow_depth_export_cs` reads resolved `1024x1024` `R32_FLOAT` depth (`40C31A9C`) directly on GPU and writes tiled `k8in16` memexport (`2 MB`), fixing sharp near/far shadow cutoff; `DrawNeedsExportFlush` + `kSampleProbes=64` + `content_hash=0` fix terrain streaming patches; `Full` (`26.6 FPS`, `22.3ms` GPU) & `Off` (`26.7 FPS`, `20.6ms` GPU) verified (`0` errors) |
+| Part 6 | Handover Shadow Export, Grass Alpha & Strict Streaming (`p041-shadow-grass-fix`) | Verified on Hardware | `jc2.nro` `76,986,565` B (`52` strong hooks); `TryShadowDepthExportLocked` reads `DepthHandOverSlotLocked` (`handed=1`) + `COMPUTE` barrier on `handed_from->texture`, `l.alpha_to_mask_test=true` + `key.alpha_to_coverage` guard fixes blocky green grass cards, `l.exact_streams=true` + immediate `RefreshLinearLocked` fix stale terrain/texture streaming; `Full` (`24.9 FPS`, `23.7ms` GPU) & `Off` (`25.2 FPS`, `22.2ms` GPU) verified (`0` errors) |
 
 *(Parts 1–4 archived in [MODLOG_ARCHIVE_p001_p015.md](MODLOG_ARCHIVE_p001_p015.md).)*
 
@@ -285,5 +286,18 @@
     - `jc2.elf`: `2026-12-02 14:20:14`, `335,435,664` B (`SHA256=1E65FD35D36F75DF33CBD54CC366D634A4DD3FB74CE48378CFA73150F83F39EF`), `52` strong hooks (`0` foreign).
     - `jc2.nro`: `2026-12-02 14:20:14`, `76,986,565` B (`SHA256=82452680FD91624010910BEA947B8491FCCAA7D4B79CC68F9E75E1ACEF860383`), `100%` verified on Switch.
     - Log confirmed `[shadow_export_cs] active page=10771 slot=5 base=10171000 size=2097152` with `0` errors; `Full` (`540p`, `26.6 FPS`, `GPU 22.3 ms`) renders crisp real-time cascade shadows with zero dark cutoff box, and `Off` (`540p`, `26.7 FPS`, `GPU 20.6 ms`) renders cleanly with dynamic shadows disabled.
-- **Next (`p041`)**:
+- **`p041-shadow-grass-fix` (Handover Shadow Export, 1x MSAA Grass Alpha-to-Mask & Strict Streaming)**:
+  - **Root Cause**:
+    1. `HandOverResolveLocked` keeps resolved shadow depth in `handed_from->texture` (`40336D90`) instead of `dest->texture` (`40C31A9C`). Reading `dest->slot` in `p040` still sampled an empty zeroed texture, keeping the near shadow cascades 100% shadowed.
+    2. `l.alpha_to_mask_test = false` left alpha-to-coverage grass/foliage draws on 1x MSAA targets without alpha discard, rendering solid rectangular green grass cards.
+    3. `l.exact_streams = false` delayed VB/IB stale detection via `ContentVerifier` across multiple frames, and `RefreshLinearLocked` skipped 15/16 frames on `sampled_linear` textures.
+  - **Fix**:
+    - `patched_textures.cpp` / `patched_draw.cpp`: Replaced `PrepareResolveTargetForComputeReadLocked` with `FindResolveTargetByPageLocked`; updated `TryShadowDepthExportLocked` to resolve `DepthHandOverSlotLocked(*src_tex, RenderComponentMapping{}, nullptr)` with explicit `COMPUTE` `SHADER_READ` barrier on `handed_from->texture`/`held->texture`, and tracked `g_last_depth_resolve_page` for both handed and drawn depth resolves.
+    - `adapter/renut_tuning_shims.cpp` / `patched_draw.cpp`: Enabled `l.alpha_to_mask_test = true` and cleared `key.alpha_to_coverage` when `alpha_to_mask_test` applies `>= 0.5` alpha test on 1x MSAA targets.
+    - `adapter/renut_tuning_shims.cpp` / `patched_textures.cpp`: Enabled `l.exact_streams = true` and removed the 1-in-16 frame skip in `RefreshLinearLocked`.
+  - **Build & Switch Verification (`p041-shadow-grass-fix`, `489` log lines, `0` errors)**:
+    - `jc2.elf`: `2026-12-02 15:10:20`, `335,437,040` B (`SHA256=61A7E12C4910295FBB53AE937542036FEDF0DAC5C2DABDE62B05DBC2A7A5CC1E`), `52` strong hooks (`0` foreign).
+    - `jc2.nro`: `2026-12-02 15:10:20`, `76,986,565` B (`SHA256=D2E94673FC7C1FF98A80A4A5BE1C5DC7A8DDB1F589D2530707403FF5DC2DF8B5`), `100%` verified on Switch.
+    - Log confirmed `[shadow_export_cs] active page=10771 slot=6 handed=1 base=10171000 size=2097152` (`0` errors); `Full` (`540p`, `24.9 FPS`, `GPU 23.7 ms`) renders real dappled tree/car/Rico shadows and crisp grass blades; `Off` (`540p`, `25.2 FPS`, `GPU 22.2 ms`) renders cleanly without dynamic shadows.
+- **Next (`p042`)**:
   1. Address remaining visual/audio backlog: black helicopter, dark/missing textures under stairs, parachute terrain LOD jitter, tank flicker, and silent `audout`.

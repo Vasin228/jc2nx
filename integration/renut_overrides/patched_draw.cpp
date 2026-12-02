@@ -1233,7 +1233,7 @@ struct Targets {
 int Jc2ShadowMode();
 bool Jc2DiagDrawCountsOn();
 uint8_t SurfaceSrgbMaskLocked(HostSurface *const *colors, uint32_t color_count);
-bool PrepareResolveTargetForComputeReadLocked(u32 base_page, uint32_t &out_slot, uint32_t &out_w, uint32_t &out_h);
+HostTexture *FindResolveTargetByPageLocked(u32 base_page);
 namespace {
 u32 g_last_depth_resolve_page = 0;
 inline bool IsShadow1024DepthOnly(const Targets &t) {
@@ -3398,7 +3398,11 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.stencil_ref_mask = t.depth ? u32(dev.m_ValuesPacket.StencilRefMask) & 0xFFFFFF : 0;
   key.stencil_ref_mask_bf = t.depth ? u32(dev.m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFF : 0;
   key.mode_control = u32(cp.ModeControl) & 0x7;
-  key.alpha_to_coverage = (u32(cp.ColorControl) >> 4) & 1;
+  const bool a2m_raw = ((u32(cp.ColorControl) >> 4) & 1) != 0;
+  const bool a2m_as_test = a2m_raw && banjo::renut_gpu::AlphaToMaskTestOn() && ps &&
+                           first->samples == plume::RenderSampleCount::COUNT_1 &&
+                           ((u32(cp.ColorControl) & 8) == 0 || (u32(cp.ColorControl) & 7) == 7);
+  key.alpha_to_coverage = (a2m_raw && !a2m_as_test) ? 1u : 0u;
   if (primitive == kRectangleList) {
     if (State().rectangle_list_gs)
       key.rectangle_list = 1;
@@ -4313,13 +4317,27 @@ bool TryShadowDepthExportLocked(VideoState &s, const ShaderRecord &vs, const Mem
   if (Jc2ShadowMode() == 1 && (render_thread::FramesDone() & 1u) == 1u)
     return true;
 #endif
-  uint32_t src_slot = kInvalidDescriptor;
-  uint32_t src_w = 0;
-  uint32_t src_h = 0;
-  if (!PrepareResolveTargetForComputeReadLocked(g_last_depth_resolve_page, src_slot, src_w, src_h) ||
-      src_w != 1024u || src_h != 1024u) {
+  HostTexture *src_tex = FindResolveTargetByPageLocked(g_last_depth_resolve_page);
+  if (!src_tex || src_tex->width != 1024u || src_tex->height != 1024u)
     return false;
+
+  uint32_t src_slot = kInvalidDescriptor;
+  plume::RenderTexture *src_gpu_tex = nullptr;
+  bool from_handover = false;
+  if (src_tex->handed_from || src_tex->held_current) {
+    src_slot = DepthHandOverSlotLocked(*src_tex, plume::RenderComponentMapping{}, nullptr);
+    if (src_tex->handed_from)
+      src_gpu_tex = src_tex->handed_from->texture.get();
+    else if (src_tex->held)
+      src_gpu_tex = src_tex->held->texture.get();
+    from_handover = true;
+  } else if (src_tex->texture && src_tex->slot != kInvalidDescriptor) {
+    src_slot = src_tex->slot;
+    src_gpu_tex = src_tex->texture.get();
+    src_tex->layout = plume::RenderTextureLayout::SHADER_READ;
   }
+  if (src_slot == UINT32_MAX || src_slot == kInvalidDescriptor || !src_gpu_tex)
+    return false;
 
   struct ShadowExportState {
     std::unique_ptr<plume::RenderShader> cs;
@@ -4386,6 +4404,8 @@ bool TryShadowDepthExportLocked(VideoState &s, const ShaderRecord &vs, const Mem
   plume::RenderCommandList *cmd = s.command_list;
   g_bound.framebuffer = nullptr;
   cmd->barriers(plume::RenderBarrierStage::COMPUTE,
+                plume::RenderTextureBarrier(src_gpu_tex, plume::RenderTextureLayout::SHADER_READ));
+  cmd->barriers(plume::RenderBarrierStage::COMPUTE,
                 plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
   cmd->setComputePipelineLayout(s.target_readback_layout.get());
   cmd->setPipeline(st.pipeline.get());
@@ -4404,8 +4424,8 @@ bool TryShadowDepthExportLocked(VideoState &s, const ShaderRecord &vs, const Mem
   static bool logged = false;
   if (!logged) {
     logged = true;
-    RGPU_INFO("[shadow_export_cs] active page={:05X} slot={} base={:08X} size={}",
-              g_last_depth_resolve_page, src_slot, exports[0].base, exports[0].size);
+    RGPU_INFO("[shadow_export_cs] active page={:05X} slot={} handed={} base={:08X} size={}",
+              g_last_depth_resolve_page, src_slot, from_handover ? 1 : 0, exports[0].base, exports[0].size);
   }
   return true;
 #else
@@ -7115,10 +7135,12 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           banjo::renut_gpu::CountSkippedResolve(true);
         } else {
           const bool handed = HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words);
-          if (handed && words == 0 && dest->host_format == plume::RenderFormat::R32_FLOAT) {
+          const bool resolved = handed || ResolveDepth(surface, dest, src, dest_x, dest_y, words);
+          if (resolved && dest->host_format == plume::RenderFormat::R32_FLOAT &&
+              dest->width == 1024u && dest->height == 1024u) {
             g_last_depth_resolve_page = dest->desc[1] >> 12;
           }
-          if (handed || ResolveDepth(surface, dest, src, dest_x, dest_y, words)) {
+          if (resolved) {
             dest->resolve_signature = sig;
             dest->words_current = words;
             if (!dest->words_wanted && dest->words_probe < kDepthWordsProbe)

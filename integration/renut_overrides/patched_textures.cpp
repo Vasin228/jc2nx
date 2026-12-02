@@ -1437,15 +1437,6 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
       t.uploaded = Upload(t, fetch, true);
     }
   } else {
-#if defined(TIMESHIFT_RECOMP)
-    if (t.changes == 0 && t.verified_frame != 0 && !t.unlocked && sampled_linear) {
-      const auto age = g_frame - t.verified_frame;
-      if (age >= 4 && (((t.guest_va >> 4) + g_frame) & 15u) != 0) {
-        t.unlocked = false;
-        return;
-      }
-    }
-#endif
     const uint64_t hash = CheckedHash(fetch, t, sampled_linear);
     if (hash != t.content_hash) {
       upload(hash);
@@ -2686,22 +2677,9 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale, b
 
 } // namespace
 
-bool PrepareResolveTargetForComputeReadLocked(u32 base_page, uint32_t &out_slot, uint32_t &out_w, uint32_t &out_h) {
+HostTexture *FindResolveTargetByPageLocked(u32 base_page) {
   auto it = g_resolve_targets.find(base_page);
-  if (it == g_resolve_targets.end())
-    return false;
-  HostTexture *t = it->second;
-  if (!t || !t->texture || t->slot == kInvalidDescriptor)
-    return false;
-  if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
-    cmd->barriers(plume::RenderBarrierStage::COMPUTE,
-                  plume::RenderTextureBarrier(t->texture.get(), plume::RenderTextureLayout::SHADER_READ));
-    t->layout = plume::RenderTextureLayout::SHADER_READ;
-  }
-  out_slot = t->slot;
-  out_w = t->width;
-  out_h = t->height;
-  return true;
+  return it != g_resolve_targets.end() ? it->second : nullptr;
 }
 
 } // namespace renut::gpu
