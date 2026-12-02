@@ -28,6 +28,10 @@
 #include "perf_breakdown.h"
 #include <rex/cvar.h>
 
+namespace timeshift::telemetry {
+extern bool g_perf_telemetry_on;
+}
+
 REXCVAR_DECLARE(bool, sa2_renut_setter_marks);
 REXCVAR_DECLARE(bool, sa2_renut_setter_marks_check);
 
@@ -419,14 +423,15 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   DeviceRecording *found_set = nullptr;
   RecordCache &cache = t_record_cache;
   const bool memo = banjo::renut_gpu::CpuMemosOn();
+  const bool perf_on = timeshift::telemetry::g_perf_telemetry_on;
   if (memo && cache.device_va == device_va && cache.command_buffer == command_buffer &&
       cache.generation == g_record_generation.load(std::memory_order_acquire) &&
       g_pending_count.load(std::memory_order_acquire) == 0) {
     found = cache.buffer;
     found_set = cache.set;
   } else {
-    ++t_cb_prof.cache_misses;
-    const uint64_t mt0 = timeshift::telemetry::NowTicks();
+    if (perf_on) ++t_cb_prof.cache_misses;
+    const uint64_t mt0 = perf_on ? timeshift::telemetry::NowTicks() : 0;
     std::lock_guard lock(g_record_mutex);
     FlushDevicePending(device_va);
     auto &slot = g_buffers[command_buffer];
@@ -437,7 +442,7 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
     found_set = &g_recording_devices[device_va];
     if (memo)
       cache = {device_va, command_buffer, g_record_generation.load(std::memory_order_acquire), found, found_set};
-    t_cb_prof.mtx_ticks += timeshift::telemetry::NowTicks() - mt0;
+    if (perf_on) t_cb_prof.mtx_ticks += timeshift::telemetry::NowTicks() - mt0;
   }
   HostCommandBuffer &buffer = *found;
   DeviceRecording &set = *found_set;
@@ -459,10 +464,10 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   // The first op of a buffer follows ops of other buffers: nothing known.
   const bool first = buffer.ops.size() == 1;
   const auto *bytes = reinterpret_cast<const u8 *>(device);
-  const uint64_t chk_t0 = timeshift::telemetry::NowTicks();
+  const uint64_t chk_t0 = perf_on ? timeshift::telemetry::NowTicks() : 0;
   uint64_t changed = 0;
   if (first) {
-    ++t_cb_prof.firsts;
+    if (perf_on) ++t_cb_prof.firsts;
     std::memcpy(set.shadow + kFetchBegin, bytes + kFetchBegin, kFetchBytes);
     static_assert(kPrivateUnreadBegin >= kTailBegin && kPrivateUnreadEnd <= d3d::kDeviceSnapshotSize);
     std::memcpy(set.shadow + kTailBegin, bytes + kTailBegin, kPrivateUnreadBegin - kTailBegin);
@@ -494,22 +499,24 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
       changed = ChangedChunks(bytes, set.shadow);
     }
   }
-  const uint64_t chk_t1 = timeshift::telemetry::NowTicks();
+  const uint64_t chk_t1 = perf_on ? timeshift::telemetry::NowTicks() : 0;
   op.plain_dirty = first ? kReadPlainChunks : changed;
   op.vs_dirty = first ? set.vs : vs_dirty;
   op.ps_dirty = first ? set.ps : ps_dirty;
   const size_t arena_before = buffer.arena.size();
   op.state = CopyState(buffer, bytes, op.plain_dirty, op.vs_dirty, op.ps_dirty);
-  const uint64_t cpy_t1 = timeshift::telemetry::NowTicks();
-  t_cb_prof.chk_ticks += chk_t1 - chk_t0;
-  t_cb_prof.cpy_ticks += cpy_t1 - chk_t1;
-  ++t_cb_prof.ops;
-  t_cb_prof.plain_chunks += static_cast<uint64_t>(std::popcount(op.plain_dirty));
-  t_cb_prof.const_groups +=
-      static_cast<uint64_t>(std::popcount(op.vs_dirty) + std::popcount(op.ps_dirty));
-  t_cb_prof.arena_bytes += static_cast<uint64_t>(buffer.arena.size() - arena_before);
-  if (++t_cb_prof.batch >= 64u) {
-    FlushCbProf(t_cb_prof);
+  if (perf_on) {
+    const uint64_t cpy_t1 = timeshift::telemetry::NowTicks();
+    t_cb_prof.chk_ticks += chk_t1 - chk_t0;
+    t_cb_prof.cpy_ticks += cpy_t1 - chk_t1;
+    ++t_cb_prof.ops;
+    t_cb_prof.plain_chunks += static_cast<uint64_t>(std::popcount(op.plain_dirty));
+    t_cb_prof.const_groups +=
+        static_cast<uint64_t>(std::popcount(op.vs_dirty) + std::popcount(op.ps_dirty));
+    t_cb_prof.arena_bytes += static_cast<uint64_t>(buffer.arena.size() - arena_before);
+    if (++t_cb_prof.batch >= 64u) {
+      FlushCbProf(t_cb_prof);
+    }
   }
   *out_buffer = &buffer;
   return &op;
@@ -601,9 +608,9 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
   constexpr u32 kWindowBytes = sizeof(d3d::WindowPacket);
   constexpr u32 kVportOffset = u32(offsetof(d3d::Device, m_ValuesPacket) + offsetof(d3d::ValuesPacket, VportXScale));
   constexpr u32 kVportBytes = 6 * sizeof(u32);
-  static std::atomic<uint64_t> s_inherit_targets{0};
-  static std::atomic<uint64_t> s_inherit_window{0};
-  static std::atomic<uint64_t> s_inherit_vport{0};
+  static uint64_t s_inherit_targets = 0;
+  static uint64_t s_inherit_window = 0;
+  static uint64_t s_inherit_vport = 0;
   auto any_nonzero_u32 = [](const u8 *p, size_t count) {
     u32 v = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -613,6 +620,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     }
     return v != 0;
   };
+  const bool perf_on = timeshift::telemetry::g_perf_telemetry_on;
   uint64_t rt_apply_ticks = 0, rt_draw_ticks = 0, rt_clr_res_ticks = 0;
   static uint64_t s_replay_chain_seq = (1ull << 60);
   bool chain_valid = false;
@@ -620,7 +628,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
   bool prev_restored_window = false;
   bool prev_restored_vport = false;
   for (const Op &op : buffer.ops) {
-    const uint64_t op_t0 = timeshift::telemetry::NowTicks();
+    const uint64_t op_t0 = perf_on ? timeshift::telemetry::NowTicks() : 0;
     ApplyState(state, buffer.arena.data() + op.state, op.plain_dirty, op.vs_dirty, op.ps_dirty);
     vs_dirty |= op.vs_dirty;
     ps_dirty |= op.ps_dirty;
@@ -630,7 +638,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     if (!any_nonzero_u32(state + kTargetsOffset, 5) && any_nonzero_u32(running + kTargetsOffset, 5)) {
       std::memcpy(state + kTargetsOffset, running + kTargetsOffset, kTargetsBytes);
       restored_targets = true;
-      const uint64_t hit = s_inherit_targets.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint64_t hit = ++s_inherit_targets;
       if (hit == 1 || hit == 5 || hit == 1000 || (hit % 50000) == 0) {
         RGPU_INFO("[cmdbuf] inherited RT/DS from running device (hit={}, cb=0x{:08X}, depth={})",
                   hit, command_buffer_va, depth);
@@ -646,7 +654,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       std::memcpy(saved_window, state + kWindowOffset, kWindowBytes);
       std::memcpy(state + kWindowOffset, running + kWindowOffset, kWindowBytes);
       restored_window = true;
-      const uint64_t hit = s_inherit_window.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint64_t hit = ++s_inherit_window;
       if (hit == 1 || hit == 5 || hit == 1000 || (hit % 50000) == 0) {
         RGPU_INFO("[cmdbuf] inherited WindowPacket from running device (hit={}, cb=0x{:08X}, depth={})",
                   hit, command_buffer_va, depth);
@@ -664,15 +672,15 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       std::memcpy(saved_vport, state + kVportOffset, kVportBytes);
       std::memcpy(state + kVportOffset, running + kVportOffset, kVportBytes);
       restored_vport = true;
-      const uint64_t hit = s_inherit_vport.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint64_t hit = ++s_inherit_vport;
       if (hit == 1 || hit == 5 || hit == 1000 || (hit % 50000) == 0) {
         RGPU_INFO("[cmdbuf] inherited Viewport from running device (hit={}, cb=0x{:08X}, depth={})",
                   hit, command_buffer_va, depth);
       }
     }
 
-    const uint64_t op_t1 = timeshift::telemetry::NowTicks();
-    rt_apply_ticks += op_t1 - op_t0;
+    const uint64_t op_t1 = perf_on ? timeshift::telemetry::NowTicks() : 0;
+    if (perf_on) rt_apply_ticks += op_t1 - op_t0;
 
     switch (op.kind) {
     case OpKind::Draw: {
@@ -705,7 +713,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       prev_restored_targets = restored_targets;
       prev_restored_window = restored_window;
       prev_restored_vport = restored_vport;
-      rt_draw_ticks += timeshift::telemetry::NowTicks() - op_t1;
+      if (perf_on) rt_draw_ticks += timeshift::telemetry::NowTicks() - op_t1;
       break;
     }
     case OpKind::Clear:
@@ -713,7 +721,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       chain_valid = false;
       ClearStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.color, op.depth,
                        op.stencil);
-      rt_clr_res_ticks += timeshift::telemetry::NowTicks() - op_t1;
+      if (perf_on) rt_clr_res_ticks += timeshift::telemetry::NowTicks() - op_t1;
       break;
     case OpKind::Resolve:
       g_chain_hint = {};
@@ -722,7 +730,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
                          op.has_dest_format ? &op.dest_format : nullptr, op.dest_x, op.dest_y,
                          op.dest_level, op.dest_slice, op.has_color ? op.color : nullptr,
                          op.depth, op.stencil);
-      rt_clr_res_ticks += timeshift::telemetry::NowTicks() - op_t1;
+      if (perf_on) rt_clr_res_ticks += timeshift::telemetry::NowTicks() - op_t1;
       break;
     case OpKind::Run:
       g_chain_hint = {};
@@ -735,14 +743,14 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       break;
     }
 
-    const uint64_t op_t2 = timeshift::telemetry::NowTicks();
+    const uint64_t op_t2 = perf_on ? timeshift::telemetry::NowTicks() : 0;
     if (restored_targets)
       std::memset(state + kTargetsOffset, 0, kTargetsBytes);
     if (restored_window)
       std::memcpy(state + kWindowOffset, saved_window, kWindowBytes);
     if (restored_vport)
       std::memcpy(state + kVportOffset, saved_vport, kVportBytes);
-    rt_apply_ticks += timeshift::telemetry::NowTicks() - op_t2;
+    if (perf_on) rt_apply_ticks += timeshift::telemetry::NowTicks() - op_t2;
   }
   g_chain_hint = {};
   {

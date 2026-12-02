@@ -65,8 +65,16 @@ REXCVAR_DEFINE_BOOL(jc2_depth_handover, true, "JC2/Renderer",
                     "Enable direct depth handover");
 REXCVAR_DEFINE_BOOL(jc2_depth_only, true, "JC2/Renderer",
                     "Enable depth-only pass optimization");
+REXCVAR_DEFINE_BOOL(jc2_diag_draw_counts, false, "JC2/Renderer",
+                    "Enable per-draw gamma_rt/gamma_tex/draw_kind diagnostic counting");
+REXCVAR_DEFINE_BOOL(jc2_perf_telemetry, true, "JC2/Perf",
+                    "Enable per-draw and per-op CPU perf timing");
 
 extern "C" const bool g_banjo_store_cards = false;
+
+namespace timeshift::telemetry {
+bool g_perf_telemetry_on = true;
+}
 
 namespace jc2::telemetry {
 extern std::atomic<uint32_t> g_telemetry_frame_draws;
@@ -117,6 +125,7 @@ void LatchTuning() {
   g_latched.resolve_skip = REXCVAR_GET(jc2_resolve_skip);
   g_latched.depth_handover = REXCVAR_GET(jc2_depth_handover);
   g_latched.depth_only = REXCVAR_GET(jc2_depth_only);
+  timeshift::telemetry::g_perf_telemetry_on = REXCVAR_GET(jc2_perf_telemetry);
   g_latched_ready.store(true, std::memory_order_release);
 }
 
@@ -302,6 +311,10 @@ void QueueKickFlush() {}
 }  // namespace banjo::renut_gpu::checks
 
 namespace renut::gpu {
+bool Jc2DiagDrawCountsOn() {
+  static const bool on = REXCVAR_GET(jc2_diag_draw_counts);
+  return on;
+}
 uint32_t GuestScreenWidth() { return 1280; }
 int Jc2SrgbTexturesMode() {
   static const int mode = []() {

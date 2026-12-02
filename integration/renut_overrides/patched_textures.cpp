@@ -2027,13 +2027,13 @@ void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t s
   // banjo-nx (2026-10-19, render-thread proposal 4): a plain static table of 256 (12 KB): both callers run on the render
   // thread (the draw's export check, KnowGuestExtent), and the thread-local one (48 KB, more than the A57's L1) cost a
   // call to read the thread pointer at every access (-mtp=soft).
-  static Entry memo[256] = {};
+  static Entry memo[1024] = {};
   uint32_t key[6];
   std::memcpy(key, fetch.dword, sizeof(key));
   uint32_t hash = 0;
   for (uint32_t word : key)
     hash = (hash ^ word) * 0x9E3779B1u;
-  Entry &entry = memo[hash >> 24];
+  Entry &entry = memo[hash >> 22];
   if (entry.valid && std::memcmp(entry.key, key, sizeof(key)) == 0) {
     std::memcpy(pages, entry.pages, sizeof(entry.pages));
     std::memcpy(sizes, entry.sizes, sizeof(entry.sizes));
