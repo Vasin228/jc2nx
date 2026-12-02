@@ -24,6 +24,7 @@
 | Part 6 | RenderThread `ChainHint` Reuse & `[perf-draw]` (`p033-rt-reuse`) | Verified on Hardware | `jc2.nro` `87,218,373` B (`51` strong hooks); wired `g_chain_hint` in `Replay()` (`tgt 30%`, `tex 75%`, `pipe 84%` hit), gated `[rt_fmt]`/`gamma_tex` diag loops, 256x `[perf4]` batching, `[perf-draw]` sub-timing (`tgt 1.08ms`, `tex 4.84ms`, `geo 3.97ms`, `const 4.49ms`, `pipe 2.23ms`, `cmd 0.90ms` @ `1718` draws) |
 | Part 6 | RenderThread Hot-Path Opt (`p034-rt-opt`) | Verified on Hardware | `jc2.nro` `87,222,469` B (`51` strong hooks); `TargetsReuse` `30%->99%` + fast `BindTargets`, `memexport` bbox + tex check memo, `skip_fetch_upload`, 64-slot decl memo, `PushFloatConstants` NEON, `Deko3DBindUniform` hoist, `jc2_perf_telemetry` toggle; **`rt_busy 26.0->20.2ms` (`-22%`), `draw 21.60->15.82ms` (`-27%`) @ `1803` draws/f** |
 | Part 6 | Async RAM Log & `SetTexture` HLE (`p035-async-log-cpu`) | Verified on Hardware | `jc2.nro` `87,259,333` B (`51` strong hooks); fixed `p034` `6 FPS` SD-flush freeze via `Jc2RamLogSink` (UI-thread 2s flush + `jc2_verbose_log` spam gating), native `SetTexture` (`sub_821C2838`) HLE (`0.92->0.45ms`, `>2x`), atomic `Jc2ShadowMode()`, `4096`-slot tex memo, full `jc2_perf_telemetry` gating; **`25.1-26.0 FPS` (`38.5-39.9ms`, `0` SD stalls, `0` errors)** |
+| Part 6 | Offline Shader Variant Precompilation (`p035-shaders-precomp`) | Verified on Hardware | `tools/precompile_jc2_variants.py`: precompiled `7,673` `DKSH` variants (`1,549` reused + `6,124` new via `uam-host`, `0` fails, `max_scratch=0`) into `deko3d_shaders_f0.bin` (`50,122,180` B); **`7,673` variants loaded on Switch, `0` runtime `uam` compiles** |
 
 *(Parts 1–4 archived in [MODLOG_ARCHIVE_p001_p015.md](MODLOG_ARCHIVE_p001_p015.md).)*
 
@@ -223,3 +224,10 @@
     - **Run B (`jc2_perf_telemetry=false`, `601` lines)**: `25.3-26.0 FPS` (`gt_frame=39.6-39.7ms`, `gpu_ms=31.3ms`, `rt_busy=20.6ms`, `0` errors/drops); proves `jc2_perf_telemetry` is NOT the bottleneck — stock `720p Full` is GPU-bound (`31.1-31.4ms` + `present=5.0-5.5ms`).
 - **Next (`p036`)**:
   1. Pre-compile runtime `uam` alpha-spec shader variants offline into `deko3d_shaders_f0.bin` (eliminate `300-625ms` hitches), then fix visual/audio bugs (black helicopter, under-stairs textures, parachute terrain LOD jitter, tank flicker, silent `audout`).
+- **`p035-shaders-precomp` (Offline Deko3D Shader Variant Precompilation)**:
+  - Created `tools/precompile_jc2_variants.py`: computes exact FNV-1a 64 variant keys matching `plume_deko3d::loadVariant()` across all `651` pixel shaders (`903 ∈ {0,5,7,8}` × `909 ∈ {0,1}`) and all `156` vertex shaders (`904 ∈ {0,1}` × `905` observed `pipeline_list.bin` + depth-only + top-12 PS input masks), merges existing `BDKC` caches, and compiles missing variants in parallel via `uam-host`.
+  - **Build & Hardware Verification**:
+    - `deko3d_shaders_f0.bin`: `2026-12-02 08:01:46`, `50,122,180` B (`SHA256=421DE7832A7383802382AEAF718571BEAFDB221F55F5635649191E900F0160F7`), `7,673` `DKSH` variants (`1,549` reused + `6,124` compiled in `134.9s`, `0` failures, `max_scratch=0`); remote SHA256 `100%` verified on Switch.
+    - **Switch Boot & 3D Run**: `[deko3d] DKSH cache sdmc:/switch/jc2/deko3d_shaders_f0.bin: 7673 variants` (`0` truncated bytes), **`runtime_uam_compiles = 0`** in `deko3d.log`, `0` errors/drops, intact 3D visuals (`p035_precomp.jpg`).
+- **Next (`p036`)**:
+  1. Fix visual & audio bugs (black helicopter, dark/missing textures under stairs, parachute terrain LOD jitter/color mismatch, tank flicker, silent `audout`).
