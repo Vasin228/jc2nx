@@ -539,7 +539,8 @@ bool DrawBlendConstant(const d3d::Device &dev, const PipelineKey &key, float rgb
 // Xenos D3DRS_DEPTHBIAS / D3DRS_SLOPESCALEDEPTHBIAS (PA_SU_POLY_OFFSET_*, ModeControl bits 11..13)
 // translated to host Deko3D/Vulkan dynamic depth bias units.
 void DrawDepthBias(const GuestDevice &device, u32 primitive, const HostSurface *depth,
-                   float &constant_factor, float &slope_factor) {
+                   float &constant_factor, float &slope_factor,
+                   bool zprepass_revz_bias = false) {
   constant_factor = 0.0f;
   slope_factor = 0.0f;
   if (!depth)
@@ -567,10 +568,13 @@ void DrawDepthBias(const GuestDevice &device, u32 primitive, const HostSurface *
     raw_scale = 0.0f;
   if (!std::isfinite(raw_offset))
     raw_offset = 0.0f;
-  if (raw_scale == 0.0f && raw_offset == 0.0f)
-    return;
-  slope_factor = raw_scale * (1.0f / 16.0f);
   const bool is_float24 = (depth->format_word & 0x3Fu) == u32(GpuTextureFormat::Fmt24_8_Float);
+  if (raw_scale == 0.0f && raw_offset == 0.0f) {
+    if (zprepass_revz_bias && polygonal && is_float24)
+      constant_factor = -4.0f;
+    return;
+  }
+  slope_factor = raw_scale * (1.0f / 16.0f);
   const float unit = is_float24 ? float(UINT32_C(1) << 24) : float((UINT32_C(1) << 24) - 1);
   constant_factor = raw_offset * unit;
 }
@@ -5703,7 +5707,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (has_dynamic_depth_bias) {
     if (!pipe_hit || !g_bound.depth_bias_set || ChainChanged(chain, 0x2A50, 0x2A5F)) {
       float depth_bias_constant = 0.0f, depth_bias_slope = 0.0f;
-      DrawDepthBias(device, call.primitive, targets.depth, depth_bias_constant, depth_bias_slope);
+      const u32 used_mask = key.color_count ? (key.color_mask & ((1u << (4 * key.color_count)) - 1u)) : 0u;
+      const u32 dc = key.depth_control;
+      const bool zprepass_revz_bias =
+          (used_mask == 0u) && ((dc & 2u) != 0u) && ((dc & 4u) != 0u) && (((dc >> 4) & 7u) == 6u);
+      DrawDepthBias(device, call.primitive, targets.depth, depth_bias_constant, depth_bias_slope,
+                    zprepass_revz_bias);
       if (!g_bound.depth_bias_set ||
           std::memcmp(&depth_bias_constant, &g_bound.depth_bias_constant, sizeof(float)) != 0 ||
           std::memcmp(&depth_bias_slope, &g_bound.depth_bias_slope, sizeof(float)) != 0) {

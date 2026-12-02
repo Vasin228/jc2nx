@@ -197,7 +197,7 @@ class Jc2SwitchApp : public rex::ReXApp {
     ApplyBootLogLevels();
     renut::gpu::ConfigureRuntime(config);
     timeshift::renderer::SetCoordinatedBackendActive(true);
-    REXLOG_INFO("[jc2] Build p043-zprepass-fma-fix (deko3d / ReNut)");
+    REXLOG_INFO("[jc2] Build p044-zprepass-bias-fix (deko3d / ReNut)");
     Jc2FlushRamLogToDisk();
   }
 
