@@ -5,7 +5,12 @@
 
 namespace timeshift::telemetry {
 extern std::atomic<uint32_t> g_telemetry_frame_draws;
+extern bool g_verbose_log_on;
 }  // namespace timeshift::telemetry
+
+namespace renut::gpu {
+void RefreshJc2ShadowMode();
+}  // namespace renut::gpu
 #include "timeshift_device_layout.h"
 #include "perf_breakdown.h"
 #include "live_diag.h"
@@ -125,10 +130,10 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
 #endif
   jc2::diag::g_live_diag.swap_stage.store(1, std::memory_order_release);
   jc2::diag::g_live_diag.last_swap_tick.store(jc2::diag::ReadSysTick(), std::memory_order_relaxed);
-  if (entry_num == 1 || (entry_num % 60) == 0) {
+  renut::gpu::RefreshJc2ShadowMode();
+  if (entry_num == 1 || (timeshift::telemetry::g_verbose_log_on && (entry_num % 60) == 0)) {
     REXLOG_INFO("[present] NativeSwap entry #{}: dev=0x{:08X}, fb=0x{:08X}, owned={}",
                 entry_num, device_va, front_buffer_va, is_owned);
-    std::fflush(stdout);
   }
 
   try {
@@ -340,11 +345,10 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     jc2::diag::g_live_diag.draws.store(
         timeshift::telemetry::g_telemetry_frame_draws.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
-    if (call_idx == 1 || (call_idx % 60) == 0) {
+    if (call_idx == 1 || (timeshift::telemetry::g_verbose_log_on && (call_idx % 60) == 0)) {
       const uint32_t retired = Word(dev_span, kPresentRetiredCount);
       REXLOG_INFO("[present] Progress: frame #{}, swap_count={}, retired={}, in_flight={}",
                   call_idx, swap_count_val, retired, swap_count_val - retired);
-      std::fflush(stdout);
     }
 
     jc2::diag::g_live_diag.swap_stage.store(5, std::memory_order_release);
@@ -378,7 +382,6 @@ void NativeSynchronizeToPresentationInterval(PPCContext& ctx, uint8_t* base) {
     const uint64_t call_idx = g_sync_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (call_idx == 1) {
       REXLOG_INFO("[present] SynchronizeToPresentationInterval active (immediate={})", immediate_flag);
-      std::fflush(stdout);
     }
     ctx.r3.u64 = 0;
   } catch (const std::exception& e) {

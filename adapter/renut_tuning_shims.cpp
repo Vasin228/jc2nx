@@ -69,16 +69,23 @@ REXCVAR_DEFINE_BOOL(jc2_diag_draw_counts, false, "JC2/Renderer",
                     "Enable per-draw gamma_rt/gamma_tex/draw_kind diagnostic counting");
 REXCVAR_DEFINE_BOOL(jc2_perf_telemetry, true, "JC2/Perf",
                     "Enable per-draw and per-op CPU perf timing");
+REXCVAR_DEFINE_BOOL(jc2_verbose_log, false, "JC2/Diag",
+                    "Enable periodic hot-path diagnostic logs");
 
 extern "C" const bool g_banjo_store_cards = false;
 
 namespace timeshift::telemetry {
 bool g_perf_telemetry_on = true;
+bool g_verbose_log_on = false;
 }
 
 namespace jc2::telemetry {
 extern std::atomic<uint32_t> g_telemetry_frame_draws;
 }
+
+namespace renut::gpu {
+void RefreshJc2ShadowMode();
+}  // namespace renut::gpu
 
 namespace banjo::renut_gpu {
 
@@ -126,6 +133,8 @@ void LatchTuning() {
   g_latched.depth_handover = REXCVAR_GET(jc2_depth_handover);
   g_latched.depth_only = REXCVAR_GET(jc2_depth_only);
   timeshift::telemetry::g_perf_telemetry_on = REXCVAR_GET(jc2_perf_telemetry);
+  timeshift::telemetry::g_verbose_log_on = REXCVAR_GET(jc2_verbose_log);
+  ::renut::gpu::RefreshJc2ShadowMode();
   g_latched_ready.store(true, std::memory_order_release);
 }
 
@@ -332,12 +341,22 @@ float Jc2OutputGamma() {
   const int pct = REXCVAR_GET(jc2_output_gamma_pct);
   return (pct > 10 && pct <= 300 && pct != 100) ? float(pct) * 0.01f : 0.0f;
 }
-int Jc2ShadowMode() {
-  if (REXCVAR_GET(renut_skip_shadows)) return 2;
+static std::atomic<int> g_jc2_shadow_mode{0};
+
+void RefreshJc2ShadowMode() {
+  if (REXCVAR_GET(renut_skip_shadows)) {
+    g_jc2_shadow_mode.store(2, std::memory_order_relaxed);
+    return;
+  }
   const std::string mode = REXCVAR_GET(jc2_shadow_mode);
-  if (mode == "Off") return 2;
-  if (mode == "Half") return 1;
-  return 0;
+  int val = 0;
+  if (mode == "Off") val = 2;
+  else if (mode == "Half") val = 1;
+  g_jc2_shadow_mode.store(val, std::memory_order_relaxed);
+}
+
+int Jc2ShadowMode() {
+  return g_jc2_shadow_mode.load(std::memory_order_relaxed);
 }
 }  // namespace renut::gpu
 

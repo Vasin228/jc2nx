@@ -64,6 +64,7 @@ REXCVAR_DECLARE(bool, renut_skip_shadows);
 #include "renut_engine/gpu/guest/widescreen.h"
 namespace timeshift::telemetry {
 extern bool g_perf_telemetry_on;
+extern bool g_verbose_log_on;
 }
 #endif
 #include <rex/cvar.h>
@@ -189,8 +190,9 @@ bool ClearRepeatOn() {
 }
 void CountRepeatedClear() {
   static uint64_t count = 0;
-  if (++count % 3000 == 1)
-    RGPU_INFO("[renut] clears of a target that held that clear already, not sent: {} (sa2_renut_clear_repeat)", count);
+  const uint64_t c = ++count;
+  if (c == 1 || (timeshift::telemetry::g_verbose_log_on && (c % 3000) == 1))
+    RGPU_INFO("[renut] clears of a target that held that clear already, not sent: {} (sa2_renut_clear_repeat)", c);
 }
 
 // banjo_renut_diag_blend_skip_exclude: the pixel shader's hash is in the list (read once).
@@ -2187,8 +2189,8 @@ struct TextureSlotMemo {
 };
 // banjo-nx (2026-10-19, render-thread proposal 3): by texture (its header address and the fetch constant's first
 // words), not by fetch slot: a texture bound earlier in the frame, through any slot, is a hit.
-constexpr uint32_t kTextureMemoEntries = 2048;
-static_assert(kTextureMemoEntries == (1u << 11));
+constexpr uint32_t kTextureMemoEntries = 4096;
+static_assert(kTextureMemoEntries == (1u << 12));
 TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
 
 // sa2-nx (2026-10-20, sa2_renut_chain_reuse): 'slot_fx' (32 entries, or null) receives each bound slot's effects (its
@@ -2246,7 +2248,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     const u32 texture_va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
     const auto *header = texture_va ? GuestPtr<const d3d::BaseTexture>(texture_va) : nullptr;
     TextureSlotMemo &m =
-        g_texture_slot_memo[((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u) >> 21];
+        g_texture_slot_memo[((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u) >> 20];
     const bool memo = banjo::renut_gpu::CpuMemosOn() && (header || !texture_va);
     if (all_memo && !(banjo::renut_gpu::CpuMemosOn() && header))
       *all_memo = false;
@@ -4611,13 +4613,21 @@ DrawDropStats g_draw_drop_stats;
 
 void MaybeLogDrawDropStats() {
   const auto &st = g_draw_drop_stats;
-  if (st.entered == 5000 || st.entered == 25000 || (st.entered % 100000) == 0) {
-    RGPU_INFO("[draw_stats] entered={} exec={} gamma_rt={} gamma_tex={} vf_bytes_mb={} drops(dev={} vs_decl={} cmd={} host_vs={} targets={} geo={} exp={} alloc={} pipe_bind={} streams={})",
-              st.entered, st.executed, st.gamma_rt, st.gamma_tex, g_vf_copy_bytes >> 20,
-              st.invalid_dev, st.missing_vs_decl, st.no_cmdlist,
-              st.no_host_vs, st.no_targets, st.no_geo, st.no_export_conv, st.no_alloc,
-              st.no_pipe_or_bind, st.no_streams);
-  }
+  const bool boot_milestone = (st.entered == 5000);
+  const bool periodic = (st.entered % 100000) == 0;
+  if (!boot_milestone && !periodic)
+    return;
+  const uint64_t any_drop = st.invalid_dev + st.missing_vs_decl + st.no_cmdlist +
+                            st.no_host_vs + st.no_targets + st.no_geo +
+                            st.no_export_conv + st.no_alloc + st.no_pipe_or_bind +
+                            st.no_streams;
+  if (!boot_milestone && !timeshift::telemetry::g_verbose_log_on && any_drop == 0)
+    return;
+  RGPU_INFO("[draw_stats] entered={} exec={} gamma_rt={} gamma_tex={} vf_bytes_mb={} drops(dev={} vs_decl={} cmd={} host_vs={} targets={} geo={} exp={} alloc={} pipe_bind={} streams={})",
+            st.entered, st.executed, st.gamma_rt, st.gamma_tex, g_vf_copy_bytes >> 20,
+            st.invalid_dev, st.missing_vs_decl, st.no_cmdlist,
+            st.no_host_vs, st.no_targets, st.no_geo, st.no_export_conv, st.no_alloc,
+            st.no_pipe_or_bind, st.no_streams);
 }
 
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {

@@ -10,10 +10,15 @@
 #include "renut_engine/gpu/sa2_setter_marks.h"
 #include <rex/cvar.h>
 #include <rex/ppc.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+
+namespace timeshift::telemetry {
+extern bool g_perf_telemetry_on;
+}  // namespace timeshift::telemetry
 
 REXCVAR_DEFINE_BOOL(renut_skip_orig_d3d, true, "Renut",
                     "Skip redundant guest D3D ring-buffer packet writes in Draw*");
@@ -80,7 +85,9 @@ struct DrawProfScope {
   bool active;
   uint64_t t0;
   explicit DrawProfScope(bool gt, bool enable = true) noexcept
-      : is_gt(gt), active(enable), t0(enable ? timeshift::telemetry::NowTicks() : 0) {}
+      : is_gt(gt),
+        active(enable && timeshift::telemetry::g_perf_telemetry_on),
+        t0(active ? timeshift::telemetry::NowTicks() : 0) {}
   ~DrawProfScope() {
     if (!active) return;
     const uint64_t dt = timeshift::telemetry::NowTicks() - t0;
@@ -501,16 +508,23 @@ template <sa2::renut::ChunkBits Bits, uint32_t SetterProfBatch::* CntField,
           uint64_t SetterProfBatch::* TicksField = nullptr>
 inline void ForwardAndMarkFixed(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
   const uint32_t device = ctx.r3.u32;
+  const bool prof = timeshift::telemetry::g_perf_telemetry_on;
   if constexpr (TicksField != nullptr) {
-    const uint64_t t0 = timeshift::telemetry::NowTicks();
-    fn(ctx, base);
-    (t_set_prof.*TicksField) += timeshift::telemetry::NowTicks() - t0;
+    if (prof) {
+      const uint64_t t0 = timeshift::telemetry::NowTicks();
+      fn(ctx, base);
+      (t_set_prof.*TicksField) += timeshift::telemetry::NowTicks() - t0;
+    } else {
+      fn(ctx, base);
+    }
   } else {
     fn(ctx, base);
   }
   sa2::renut::MarkFixed<Bits.w[0], Bits.w[1]>(device);
-  ++(t_set_prof.*CntField);
-  BumpSetterBatch();
+  if (prof) {
+    ++(t_set_prof.*CntField);
+    BumpSetterBatch();
+  }
 }
 
 inline void ForwardAndMarkAll(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
@@ -519,8 +533,10 @@ inline void ForwardAndMarkAll(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
   if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
     sa2::renut::MarkAll();
   }
-  ++t_set_prof.rt_cnt;
-  BumpSetterBatch();
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    ++t_set_prof.rt_cnt;
+    BumpSetterBatch();
+  }
 }
 
 }  // namespace
@@ -545,8 +561,10 @@ REX_EXTERN(sub_821C4E50) {
   StoreU32BE(base + device + 11992u, ctx.r4.u32);
   StoreU64BE(base + device + 16u, LoadU64BE(base + device + 16u) | 0x80000ull);
   sa2::renut::MarkFixed<kJc2BitsVertexDecl.w[0], kJc2BitsVertexDecl.w[1]>(device);
-  ++t_set_prof.vdecl_cnt;
-  BumpSetterBatch();
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    ++t_set_prof.vdecl_cnt;
+    BumpSetterBatch();
+  }
 }
 
 // SetIndices (0x821BF328)
@@ -564,8 +582,10 @@ REX_EXTERN(sub_821BF328) {
     __imp__sub_821BF328(ctx, base);
   }
   sa2::renut::MarkFixed<kJc2BitsIndices.w[0], kJc2BitsIndices.w[1]>(device);
-  ++t_set_prof.ib_cnt;
-  BumpSetterBatch();
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    ++t_set_prof.ib_cnt;
+    BumpSetterBatch();
+  }
 }
 
 JC2_MARK_FIXED_TIMED_HOOK(sub_821C4A78, kJc2BitsPixelShader, ps_cnt, ps_ticks)   // SetPixelShader
@@ -618,23 +638,77 @@ REX_EXTERN(sub_821BF208) {
       sa2::renut::MarkAll();
     }
   }
-  ++t_set_prof.vb_cnt;
-  BumpSetterBatch();
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    ++t_set_prof.vb_cnt;
+    BumpSetterBatch();
+  }
 }
 
-// SetTexture(device, sampler, tex)
+// SetTexture(device, sampler, tex, dirty_mask)
 REX_EXTERN(__imp__sub_821C2838);
 REX_EXTERN(sub_821C2838) {
   const uint32_t device = ctx.r3.u32;
   const uint32_t sampler = ctx.r4.u32;
-  const uint64_t t0 = timeshift::telemetry::NowTicks();
-  __imp__sub_821C2838(ctx, base);
-  t_set_prof.tex_ticks += timeshift::telemetry::NowTicks() - t0;
-  if (sampler < kJc2TexMarks.size()) {
+  const uint32_t tex = ctx.r5.u32;
+  const bool prof = timeshift::telemetry::g_perf_telemetry_on;
+  const uint64_t t0 = prof ? timeshift::telemetry::NowTicks() : 0;
+  const uint32_t fence = LoadU32BE(base + device + 10908u);
+  if (fence != 0u && sampler < kJc2TexMarks.size()) {
+    const uint32_t slot_off = device + 12720u + sampler * 4u;
+    const uint32_t old = LoadU32BE(base + slot_off);
+    const uint32_t fetch_off = device + 1152u + sampler * 24u;
+    if (tex != 0u) {
+      const uint32_t w0 = LoadU32BE(base + tex + 28u);
+      const uint32_t w1 = LoadU32BE(base + tex + 32u);
+      const uint32_t w2 = LoadU32BE(base + tex + 36u);
+      const uint32_t w3 = LoadU32BE(base + tex + 40u);
+      const uint32_t w4 = LoadU32BE(base + tex + 44u);
+      const uint32_t w5 = LoadU32BE(base + tex + 48u);
+
+      const uint32_t d0 = LoadU32BE(base + fetch_off + 0u);
+      const uint32_t d1 = LoadU32BE(base + fetch_off + 4u);
+      const uint32_t d3 = LoadU32BE(base + fetch_off + 12u);
+      const uint32_t d4 = LoadU32BE(base + fetch_off + 16u);
+      const uint32_t d5 = LoadU32BE(base + fetch_off + 20u);
+
+      const uint32_t phys1 = ((((w1 >> 20) & 0xFFFu) + 512u) & 0x1000u) + (w1 & 0x1FFFFFFFu);
+      const uint32_t phys5 = ((((w5 >> 20) & 0xFFFu) + 512u) & 0x1000u) + (w5 & 0x1FFFFE00u);
+
+      const uint32_t out0 = (d0 & 0x003FFC00u) | (w0 & ~0x003FFC00u);
+      const uint32_t out1 = (d1 & 0x00000800u) | (phys1 & ~0x00000800u);
+      const uint32_t out2 = w2;
+      const uint32_t out3 = (d3 & 0x7FF80000u) | (w3 & ~0x7FF80000u);
+      const uint32_t min_lod = std::max<uint32_t>((w4 >> 2) & 0xFu, base[device + sampler + 12126u]);
+      const uint32_t max_lod = std::min<uint32_t>((w4 >> 6) & 0xFu, base[device + sampler + 12152u]);
+      const uint32_t out4 = (d4 & ~0x000003FCu) | ((min_lod & 0xFu) << 2) | ((max_lod & 0xFu) << 6);
+      const uint32_t out5 = (d5 & 0x000001FFu) | (phys5 & ~0x000001FFu);
+
+      StoreU32BE(base + fetch_off + 0u, out0);
+      StoreU32BE(base + fetch_off + 4u, out1);
+      StoreU32BE(base + fetch_off + 8u, out2);
+      StoreU32BE(base + fetch_off + 12u, out3);
+      StoreU32BE(base + fetch_off + 16u, out4);
+      StoreU32BE(base + fetch_off + 20u, out5);
+      StoreU64BE(base + device + 24u, LoadU64BE(base + device + 24u) | ctx.r6.u64);
+    } else {
+      base[fetch_off + 3u] &= 0xFCu;
+    }
+    StoreU32BE(base + slot_off, tex);
+    if (old != 0u) {
+      StoreU32BE(base + old + 8u, fence);
+    }
     sa2::renut::Mark(device, kJc2TexMarks[sampler]);
-  } else if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
-    sa2::renut::MarkAll();
+  } else {
+    __imp__sub_821C2838(ctx, base);
+    if (sampler < kJc2TexMarks.size()) {
+      sa2::renut::Mark(device, kJc2TexMarks[sampler]);
+    } else if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
+      sa2::renut::MarkAll();
+    }
   }
-  ++t_set_prof.tex_cnt;
-  BumpSetterBatch();
+  if (prof) {
+    t_set_prof.tex_ticks += timeshift::telemetry::NowTicks() - t0;
+    ++t_set_prof.tex_cnt;
+    BumpSetterBatch();
+  }
 }

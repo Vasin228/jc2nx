@@ -30,6 +30,7 @@
 
 namespace timeshift::telemetry {
 extern bool g_perf_telemetry_on;
+extern bool g_verbose_log_on;
 }
 
 REXCVAR_DECLARE(bool, sa2_renut_setter_marks);
@@ -639,7 +640,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       std::memcpy(state + kTargetsOffset, running + kTargetsOffset, kTargetsBytes);
       restored_targets = true;
       const uint64_t hit = ++s_inherit_targets;
-      if (hit == 1 || hit == 5 || hit == 1000 || (hit % 50000) == 0) {
+      if (hit == 1 || hit == 5 || (timeshift::telemetry::g_verbose_log_on && (hit == 1000 || (hit % 50000) == 0))) {
         RGPU_INFO("[cmdbuf] inherited RT/DS from running device (hit={}, cb=0x{:08X}, depth={})",
                   hit, command_buffer_va, depth);
       }
@@ -655,7 +656,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       std::memcpy(state + kWindowOffset, running + kWindowOffset, kWindowBytes);
       restored_window = true;
       const uint64_t hit = ++s_inherit_window;
-      if (hit == 1 || hit == 5 || hit == 1000 || (hit % 50000) == 0) {
+      if (hit == 1 || hit == 5 || (timeshift::telemetry::g_verbose_log_on && (hit == 1000 || (hit % 50000) == 0))) {
         RGPU_INFO("[cmdbuf] inherited WindowPacket from running device (hit={}, cb=0x{:08X}, depth={})",
                   hit, command_buffer_va, depth);
       }
@@ -673,7 +674,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       std::memcpy(state + kVportOffset, running + kVportOffset, kVportBytes);
       restored_vport = true;
       const uint64_t hit = ++s_inherit_vport;
-      if (hit == 1 || hit == 5 || hit == 1000 || (hit % 50000) == 0) {
+      if (hit == 1 || hit == 5 || (timeshift::telemetry::g_verbose_log_on && (hit == 1000 || (hit % 50000) == 0))) {
         RGPU_INFO("[cmdbuf] inherited Viewport from running device (hit={}, cb=0x{:08X}, depth={})",
                   hit, command_buffer_va, depth);
       }

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -22,9 +23,75 @@
 #include <rex/system/kernel_state.h>
 #include <rex/ui/windowed_app.h>
 #include <rex/ui/windowed_app_context.h>
+#include <spdlog/sinks/base_sink.h>
 
 REXCVAR_DEFINE_BOOL(jc2_dump_threads, false, "JC2/Diag",
                     "Dump kernel threads every 20s");
+
+namespace {
+
+class Jc2RamLogSink final : public spdlog::sinks::base_sink<std::mutex> {
+ public:
+  static constexpr size_t kReserveBytes = 131072;
+  static constexpr size_t kMaxBytes = 524288;
+
+  Jc2RamLogSink() { buf_.reserve(kReserveBytes); }
+
+  void Drain(std::string& out, size_t& dropped) {
+    std::lock_guard<std::mutex> lock(this->mutex_);
+    out.swap(buf_);
+    if (buf_.capacity() < kReserveBytes) {
+      buf_.reserve(kReserveBytes);
+    }
+    dropped = dropped_bytes_;
+    dropped_bytes_ = 0;
+  }
+
+ protected:
+  void sink_it_(const spdlog::details::log_msg& msg) override {
+    spdlog::memory_buf_t formatted;
+    this->formatter_->format(msg, formatted);
+    if (buf_.size() + formatted.size() <= kMaxBytes) {
+      buf_.append(formatted.data(), formatted.size());
+    } else {
+      dropped_bytes_ += formatted.size();
+    }
+  }
+
+  // Intentional no-op: only Jc2FlushRamLogToDisk() on the UI/exit path touches SD.
+  void flush_() override {}
+
+ private:
+  std::string buf_;
+  size_t dropped_bytes_ = 0;
+};
+
+std::shared_ptr<Jc2RamLogSink> g_ram_log_sink;
+std::mutex g_ram_log_disk_mtx;
+
+}  // namespace
+
+extern "C" void Jc2FlushRamLogToDisk(void) {
+  auto sink = g_ram_log_sink;
+  if (!sink) {
+    std::fflush(stdout);
+    return;
+  }
+  std::string chunk;
+  size_t dropped = 0;
+  sink->Drain(chunk, dropped);
+  if (chunk.empty() && dropped == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> disk_lock(g_ram_log_disk_mtx);
+  if (dropped > 0) {
+    std::fprintf(stdout, "[log] dropped %zu bytes (RAM buffer cap)\n", dropped);
+  }
+  if (!chunk.empty()) {
+    std::fwrite(chunk.data(), 1, chunk.size(), stdout);
+  }
+  std::fflush(stdout);
+}
 
 extern "C" {
 // Weakly referenced by librexruntimerd.a; counter available for boot diagnostics.
@@ -116,6 +183,7 @@ class Jc2SwitchAppContext : public WindowedAppContext {
     using Clock = std::chrono::steady_clock;
     const auto start_tp = Clock::now();
     auto last_hb_tp = start_tp;
+    auto last_flush_tp = start_tp;
     auto last_dump_tp = start_tp;
     uint64_t loop_iter = 0;
 
@@ -131,7 +199,7 @@ class Jc2SwitchAppContext : public WindowedAppContext {
     REXLOG_INFO("[diag] LiveDiag VA=0x{:016X} size={}",
                 reinterpret_cast<uintptr_t>(&jc2::diag::g_live_diag),
                 sizeof(jc2::diag::g_live_diag));
-    std::fflush(stdout);
+    Jc2FlushRamLogToDisk();
 
     for (;;) {
       jc2::diag::g_live_diag.ui_loop_iter.store(++loop_iter, std::memory_order_relaxed);
@@ -166,7 +234,8 @@ class Jc2SwitchAppContext : public WindowedAppContext {
         Jc2LogFenceWaitIfActive();
 
         jc2::diag::g_live_diag.ui_stage.store(6, std::memory_order_release);
-        std::fflush(stdout);
+        Jc2FlushRamLogToDisk();
+        last_flush_tp = now;
       }
 
       if (REXCVAR_GET(jc2_dump_threads) && (now - last_dump_tp) >= std::chrono::seconds(20)) {
@@ -176,8 +245,12 @@ class Jc2SwitchAppContext : public WindowedAppContext {
           jc2::diag::g_live_diag.ui_stage.store(7, std::memory_order_release);
           ks->DumpThreads();
           jc2::diag::g_live_diag.ui_stage.store(8, std::memory_order_release);
-          std::fflush(stdout);
+          Jc2FlushRamLogToDisk();
+          last_flush_tp = now;
         }
+      } else if ((now - last_flush_tp) >= std::chrono::seconds(2)) {
+        last_flush_tp = now;
+        Jc2FlushRamLogToDisk();
       }
       jc2::diag::g_live_diag.ui_stage.store(9, std::memory_order_release);
     }
@@ -210,7 +283,7 @@ int main(int argc, char* argv[]) {
     setvbuf(stderr, nullptr, _IONBF, 0);
   }
 
-  std::printf("=== Just Cause 2 Switch Stage 2B GPU Bringup (p031-corefix) ===\n");
+  std::printf("=== Just Cause 2 Switch (p035-async-log-cpu) ===\n");
   std::fflush(stdout);
 
   static char default_arg0[] = "jc2";
@@ -222,7 +295,17 @@ int main(int argc, char* argv[]) {
 
   auto remaining = rex::cvar::Init(argc, argv);
   rex::cvar::ApplyEnvironment();
-  rex::InitLoggingEarly();
+
+  g_ram_log_sink = std::make_shared<Jc2RamLogSink>();
+  g_ram_log_sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] [%n] [t%t] %v");
+  rex::LogConfig log_cfg{};
+  log_cfg.default_level = spdlog::level::info;
+  log_cfg.log_to_console = false;
+  log_cfg.log_file = nullptr;
+  log_cfg.app_name.clear();
+  log_cfg.flush_level = spdlog::level::off;
+  log_cfg.extra_sinks.push_back(g_ram_log_sink);
+  rex::InitLogging(log_cfg);
 
   REXLOG_INFO("ReXGlue JC2 Switch bootstrap starting...");
 
@@ -248,6 +331,7 @@ int main(int argc, char* argv[]) {
   }
 
   rex::FlushLogging();
+  Jc2FlushRamLogToDisk();
   std::fflush(stdout);
   std::fflush(stderr);
   return result;

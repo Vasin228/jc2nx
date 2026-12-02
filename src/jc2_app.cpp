@@ -28,6 +28,7 @@
 REXCVAR_DECLARE(std::string, log_level);
 
 extern "C" {
+void Jc2FlushRamLogToDisk(void);
 void PathEngine_Register(rex::runtime::IModuleRegistrar* registrar);
 uint32_t Jc2RegisterDefaultVtableSupplement(rex::runtime::FunctionDispatcher* fd);
 uint32_t Jc2RegisterPathEngineVtableSupplement(rex::runtime::FunctionDispatcher* fd);
@@ -105,6 +106,7 @@ void InstallCrashHandlers() {
       std::fprintf(stderr, "[FATAL] Uncaught non-standard exception!\n");
     }
     rex::FlushLogging();
+    Jc2FlushRamLogToDisk();
     std::fflush(stdout);
     std::fflush(stderr);
 #if defined(__SWITCH__)
@@ -121,6 +123,7 @@ void InstallCrashHandlers() {
     jc2::diag::g_live_diag.fatal_tick.store(jc2::diag::ReadSysTick(), std::memory_order_release);
     std::fprintf(stderr, "\n[FATAL] Caught signal: %d!\n", sig);
     rex::FlushLogging();
+    Jc2FlushRamLogToDisk();
     std::fflush(stdout);
     std::fflush(stderr);
 #if defined(__SWITCH__)
@@ -181,12 +184,21 @@ class Jc2SwitchApp : public rex::ReXApp {
     paths.config_path = "sdmc:/switch/jc2/jc2.toml";
   }
 
+  void OnPostInitLogging() override {
+    ApplyBootLogLevels();
+    for (const auto& entry : rex::GetAllCategories()) {
+      if (entry.logger) {
+        entry.logger->flush_on(spdlog::level::off);
+      }
+    }
+  }
+
   void OnPreSetup(rex::RuntimeConfig& config) override {
     ApplyBootLogLevels();
     renut::gpu::ConfigureRuntime(config);
     timeshift::renderer::SetCoordinatedBackendActive(true);
-    REXLOG_INFO("[jc2] Stage 2B GPU Bringup Build p031-corefix (deko3d / ReNut)");
-    std::fflush(stdout);
+    REXLOG_INFO("[jc2] Build p035-async-log-cpu (deko3d / ReNut)");
+    Jc2FlushRamLogToDisk();
   }
 
   std::optional<rex::PathConfig> OnFinalizePaths(
@@ -194,11 +206,13 @@ class Jc2SwitchApp : public rex::ReXApp {
       std::function<void(rex::PathConfig)> resume) override {
     if (!renut::gpu::StartRenderer(app_context(), [] { return nullptr; })) {
       REXLOG_ERROR("[jc2] ReNut/deko3d StartRenderer failed");
+      Jc2FlushRamLogToDisk();
       app_context().QuitFromUIThread();
       return std::nullopt;
     }
     REXLOG_INFO("[jc2] ReNut/deko3d renderer initialized");
     ApplyBootLogLevels();
+    Jc2FlushRamLogToDisk();
     return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
   }
 
@@ -226,7 +240,7 @@ class Jc2SwitchApp : public rex::ReXApp {
     const uint32_t pe_supp = Jc2RegisterPathEngineVtableSupplement(fd);
     REXLOG_INFO("[jc2] Registered vtable supplement: {} default + {} pathengine functions",
                 def_supp, pe_supp);
-    std::fflush(stdout);
+    Jc2FlushRamLogToDisk();
   }
 
   std::unique_ptr<rex::ui::ImmediateDrawer> OnCreateImmediateDrawer() override {
@@ -237,6 +251,7 @@ class Jc2SwitchApp : public rex::ReXApp {
     renut::gpu::ShutdownRenderer();
     REXLOG_INFO("[jc2] Jc2SwitchApp shutting down");
     rex::FlushLogging();
+    Jc2FlushRamLogToDisk();
     rex::ReXApp::OnShutdown();
   }
 };

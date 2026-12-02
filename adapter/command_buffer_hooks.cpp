@@ -29,6 +29,11 @@ uint32_t RecordedOpCount(uint32_t device_va);
 void EndRecording(uint32_t device_va);
 }  // namespace renut::gpu
 
+namespace timeshift::telemetry {
+extern bool g_perf_telemetry_on;
+extern bool g_verbose_log_on;
+}  // namespace timeshift::telemetry
+
 namespace {
 
 bool Owned(uint32_t device) {
@@ -153,7 +158,8 @@ REX_EXTERN(sub_821BBA38) {  // BeginCommandBuffer
       __imp__sub_821BBA38(ctx, base);
       return;
     }
-    const uint64_t cb_t0 = timeshift::telemetry::NowTicks();
+    const bool prof = timeshift::telemetry::g_perf_telemetry_on;
+    const uint64_t cb_t0 = prof ? timeshift::telemetry::NowTicks() : 0;
     auto& registry = timeshift::renderer::DeviceRegistryRuntime();
     bool owned = false;
     auto lease = registry.AcquireIfOwned(device, false, owned);
@@ -162,8 +168,10 @@ REX_EXTERN(sub_821BBA38) {  // BeginCommandBuffer
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    (is_gt ? timeshift::telemetry::g_prof_gt_cb_cnt : timeshift::telemetry::g_prof_wk_cb_cnt)
-        .fetch_add(1, std::memory_order_relaxed);
+    if (prof) {
+      (is_gt ? timeshift::telemetry::g_prof_gt_cb_cnt : timeshift::telemetry::g_prof_wk_cb_cnt)
+          .fetch_add(1, std::memory_order_relaxed);
+    }
 
     timeshift::renderer::FlushPendingDraw(device);
     jc2::diag::g_live_diag.cb_stage.store(1, std::memory_order_release);
@@ -177,30 +185,34 @@ REX_EXTERN(sub_821BBA38) {  // BeginCommandBuffer
       lease = {};
     }
 
-    const uint64_t gt0 = timeshift::telemetry::NowTicks();
+    const uint64_t gt0 = prof ? timeshift::telemetry::NowTicks() : 0;
     __imp__sub_821BBA38(ctx, base);
-    const uint64_t gt_dt = timeshift::telemetry::NowTicks() - gt0;
-    (is_gt ? timeshift::telemetry::g_prof_gt_cb_guest_ticks : timeshift::telemetry::g_prof_wk_cb_guest_ticks)
-        .fetch_add(gt_dt, std::memory_order_relaxed);
-    timeshift::telemetry::g_prof_cb_beg_guest_ticks.fetch_add(gt_dt, std::memory_order_relaxed);
+    if (prof) {
+      const uint64_t gt_dt = timeshift::telemetry::NowTicks() - gt0;
+      (is_gt ? timeshift::telemetry::g_prof_gt_cb_guest_ticks : timeshift::telemetry::g_prof_wk_cb_guest_ticks)
+          .fetch_add(gt_dt, std::memory_order_relaxed);
+      timeshift::telemetry::g_prof_cb_beg_guest_ticks.fetch_add(gt_dt, std::memory_order_relaxed);
+    }
     if (command_buffer) {
       renut::gpu::BeginRecording(device, command_buffer);
       if (is_title) {
         sa2::renut::MarkAll();
       }
     }
-    const uint64_t cb_dt = timeshift::telemetry::NowTicks() - cb_t0;
-    (is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks)
-        .fetch_add(cb_dt, std::memory_order_relaxed);
-    timeshift::telemetry::g_prof_cb_beg_ticks.fetch_add(cb_dt, std::memory_order_relaxed);
-    timeshift::telemetry::g_prof_cb_beg_cnt.fetch_add(1, std::memory_order_relaxed);
+    if (prof) {
+      const uint64_t cb_dt = timeshift::telemetry::NowTicks() - cb_t0;
+      (is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks)
+          .fetch_add(cb_dt, std::memory_order_relaxed);
+      timeshift::telemetry::g_prof_cb_beg_ticks.fetch_add(cb_dt, std::memory_order_relaxed);
+      timeshift::telemetry::g_prof_cb_beg_cnt.fetch_add(1, std::memory_order_relaxed);
+    }
 
     static std::atomic<uint64_t> s_begin_count{0};
     const uint64_t n = s_begin_count.fetch_add(1, std::memory_order_relaxed) + 1;
     timeshift::telemetry::g_diag_beg_cb.store(n, std::memory_order_relaxed);
     jc2::diag::g_live_diag.beg_cb.store(n, std::memory_order_relaxed);
     jc2::diag::g_live_diag.cb_stage.store(2, std::memory_order_release);
-    if (n <= 8 || (n % 500) == 0) {
+    if (n <= 8 || (timeshift::telemetry::g_verbose_log_on && (n % 500) == 0)) {
       REXLOG_INFO("[cmdbuf] BeginCommandBuffer #{}: dev=0x{:08X}, cb=0x{:08X}, flags=0x{:X}, recording={}",
                   n, device, command_buffer, flags, command_buffer != 0);
     }
@@ -218,7 +230,8 @@ REX_EXTERN(sub_821BC0C0) {  // EndCommandBuffer
       __imp__sub_821BC0C0(ctx, base);
       return;
     }
-    const uint64_t cb_t0 = timeshift::telemetry::NowTicks();
+    const bool prof = timeshift::telemetry::g_perf_telemetry_on;
+    const uint64_t cb_t0 = prof ? timeshift::telemetry::NowTicks() : 0;
     auto& registry = timeshift::renderer::DeviceRegistryRuntime();
     bool owned = false;
     auto lease = registry.AcquireIfOwned(device, false, owned);
@@ -227,13 +240,6 @@ REX_EXTERN(sub_821BC0C0) {  // EndCommandBuffer
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope cb_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_cb_cnt : &timeshift::telemetry::g_prof_wk_cb_cnt);
-    timeshift::telemetry::PerfScope cb_end_prof(
-        timeshift::telemetry::g_prof_cb_end_ticks,
-        &timeshift::telemetry::g_prof_cb_end_cnt);
-    (void)cb_t0;
     if (!lease) {
       ctx.r3.u64 = 0x80004005u;
       return;
@@ -259,12 +265,14 @@ REX_EXTERN(sub_821BC0C0) {  // EndCommandBuffer
     }
 
     {
-      const uint64_t gt0 = timeshift::telemetry::NowTicks();
+      const uint64_t gt0 = prof ? timeshift::telemetry::NowTicks() : 0;
       FastUnsetAll(ctx, base, device, dev);
-      const uint64_t gt_dt = timeshift::telemetry::NowTicks() - gt0;
-      (is_gt ? timeshift::telemetry::g_prof_gt_cb_guest_ticks : timeshift::telemetry::g_prof_wk_cb_guest_ticks)
-          .fetch_add(gt_dt, std::memory_order_relaxed);
-      timeshift::telemetry::g_prof_cb_end_guest_ticks.fetch_add(gt_dt, std::memory_order_relaxed);
+      if (prof) {
+        const uint64_t gt_dt = timeshift::telemetry::NowTicks() - gt0;
+        (is_gt ? timeshift::telemetry::g_prof_gt_cb_guest_ticks : timeshift::telemetry::g_prof_wk_cb_guest_ticks)
+            .fetch_add(gt_dt, std::memory_order_relaxed);
+        timeshift::telemetry::g_prof_cb_end_guest_ticks.fetch_add(gt_dt, std::memory_order_relaxed);
+      }
     }
 
     bool oom = false;
@@ -298,12 +306,22 @@ REX_EXTERN(sub_821BC0C0) {  // EndCommandBuffer
     }
     ctx.r3.u64 = oom ? 0x8007000Eu : 0u;
 
+    if (prof) {
+      const uint64_t cb_dt = timeshift::telemetry::NowTicks() - cb_t0;
+      (is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks)
+          .fetch_add(cb_dt, std::memory_order_relaxed);
+      (is_gt ? timeshift::telemetry::g_prof_gt_cb_cnt : timeshift::telemetry::g_prof_wk_cb_cnt)
+          .fetch_add(1, std::memory_order_relaxed);
+      timeshift::telemetry::g_prof_cb_end_ticks.fetch_add(cb_dt, std::memory_order_relaxed);
+      timeshift::telemetry::g_prof_cb_end_cnt.fetch_add(1, std::memory_order_relaxed);
+    }
+
     static std::atomic<uint64_t> s_end_count{0};
     const uint64_t n = s_end_count.fetch_add(1, std::memory_order_relaxed) + 1;
     timeshift::telemetry::g_diag_end_cb.store(n, std::memory_order_relaxed);
     jc2::diag::g_live_diag.end_cb.store(n, std::memory_order_relaxed);
     jc2::diag::g_live_diag.cb_stage.store(4, std::memory_order_release);
-    if (n <= 8 || (n % 500) == 0) {
+    if (n <= 8 || (timeshift::telemetry::g_verbose_log_on && (n % 500) == 0)) {
       REXLOG_INFO("[cmdbuf] EndCommandBuffer #{}: dev=0x{:08X}, cb=0x{:08X}, oom={}",
                   n, device, command_buffer, oom);
     }
@@ -332,13 +350,9 @@ REX_EXTERN(sub_821BC498) {  // RunCommandBuffer
       return;
     }
     if (!command_buffer || !lease) return;
+    const bool prof = timeshift::telemetry::g_perf_telemetry_on;
+    const uint64_t cb_t0 = prof ? timeshift::telemetry::NowTicks() : 0;
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope cb_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_cb_cnt : &timeshift::telemetry::g_prof_wk_cb_cnt);
-    timeshift::telemetry::PerfScope cb_run_prof(
-        timeshift::telemetry::g_prof_cb_run_ticks,
-        &timeshift::telemetry::g_prof_cb_run_cnt);
 
     timeshift::renderer::FlushPendingDraw(device);
     jc2::diag::g_live_diag.cb_stage.store(5, std::memory_order_release);
@@ -353,13 +367,22 @@ REX_EXTERN(sub_821BC498) {  // RunCommandBuffer
     if (lease->title) {
       sa2::renut::MarkAll();
     }
+    if (prof) {
+      const uint64_t cb_dt = timeshift::telemetry::NowTicks() - cb_t0;
+      (is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks)
+          .fetch_add(cb_dt, std::memory_order_relaxed);
+      (is_gt ? timeshift::telemetry::g_prof_gt_cb_cnt : timeshift::telemetry::g_prof_wk_cb_cnt)
+          .fetch_add(1, std::memory_order_relaxed);
+      timeshift::telemetry::g_prof_cb_run_ticks.fetch_add(cb_dt, std::memory_order_relaxed);
+      timeshift::telemetry::g_prof_cb_run_cnt.fetch_add(1, std::memory_order_relaxed);
+    }
 
     static std::atomic<uint64_t> s_run_count{0};
     const uint64_t n = s_run_count.fetch_add(1, std::memory_order_relaxed) + 1;
     timeshift::telemetry::g_diag_run_cb.store(n, std::memory_order_relaxed);
     jc2::diag::g_live_diag.run_cb.store(n, std::memory_order_relaxed);
     jc2::diag::g_live_diag.cb_stage.store(6, std::memory_order_release);
-    if (n <= 8 || (n % 500) == 0) {
+    if (n <= 8 || (timeshift::telemetry::g_verbose_log_on && (n % 500) == 0)) {
       REXLOG_INFO("[cmdbuf] RunCommandBuffer #{}: dev=0x{:08X}, cb=0x{:08X}, nested={}",
                   n, device, command_buffer, recording);
     }
@@ -373,7 +396,8 @@ REX_EXTERN(sub_821BBF90) {  // QueryBufferSpace
   const uint32_t device = ctx.r3.u32;
   const uint32_t used_ptr = ctx.r4.u32;
   const uint32_t free_ptr = ctx.r5.u32;
-  const uint64_t cb_t0 = timeshift::telemetry::NowTicks();
+  const bool prof = timeshift::telemetry::g_perf_telemetry_on;
+  const uint64_t cb_t0 = prof ? timeshift::telemetry::NowTicks() : 0;
   try {
     if (timeshift::renderer::DeviceLifecycleHooksEnabled() && used_ptr != 0u && free_ptr != 0u) {
       auto* dev_ptr = rex::memory::GuestPtr<uint8_t*>(base, device);
@@ -395,14 +419,16 @@ REX_EXTERN(sub_821BBF90) {  // QueryBufferSpace
               if (auto* free_host = rex::memory::GuestPtr<uint8_t*>(base, free_ptr)) {
                 Put(std::span<uint8_t>(free_host, 4), 0, free_bytes);
               }
-              const uint64_t qbs_dt = timeshift::telemetry::NowTicks() - cb_t0;
-              const bool is_gt = timeshift::telemetry::t_is_game_thread;
-              (is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks)
-                  .fetch_add(qbs_dt, std::memory_order_relaxed);
-              timeshift::telemetry::g_prof_cb_qbs_ticks.fetch_add(qbs_dt, std::memory_order_relaxed);
-              timeshift::telemetry::g_prof_cb_qbs_cnt.fetch_add(1, std::memory_order_relaxed);
-              (is_gt ? timeshift::telemetry::g_prof_gt_cb_cnt : timeshift::telemetry::g_prof_wk_cb_cnt)
-                  .fetch_add(1, std::memory_order_relaxed);
+              if (prof) {
+                const uint64_t qbs_dt = timeshift::telemetry::NowTicks() - cb_t0;
+                const bool is_gt = timeshift::telemetry::t_is_game_thread;
+                (is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks)
+                    .fetch_add(qbs_dt, std::memory_order_relaxed);
+                timeshift::telemetry::g_prof_cb_qbs_ticks.fetch_add(qbs_dt, std::memory_order_relaxed);
+                timeshift::telemetry::g_prof_cb_qbs_cnt.fetch_add(1, std::memory_order_relaxed);
+                (is_gt ? timeshift::telemetry::g_prof_gt_cb_cnt : timeshift::telemetry::g_prof_wk_cb_cnt)
+                    .fetch_add(1, std::memory_order_relaxed);
+              }
               return;
             }
           }
@@ -414,7 +440,7 @@ REX_EXTERN(sub_821BBF90) {  // QueryBufferSpace
     std::fflush(stderr);
   }
   __imp__sub_821BBF90(ctx, base);
-  const uint64_t gt_dt = timeshift::telemetry::NowTicks() - cb_t0;
+  const uint64_t gt_dt = prof ? (timeshift::telemetry::NowTicks() - cb_t0) : 0;
   try {
     if (Owned(device) && used_ptr && renut::gpu::IsRecordingCommandBuffer(device)) {
       const uint32_t ops = renut::gpu::RecordedOpCount(device);
@@ -426,22 +452,25 @@ REX_EXTERN(sub_821BBF90) {  // QueryBufferSpace
           Put(p, 0, new_used);
           static std::atomic<uint64_t> s_qbs_adjusted{0};
           const uint64_t hit = s_qbs_adjusted.fetch_add(1, std::memory_order_relaxed) + 1;
-          if (hit == 1 || hit == 5 || hit == 100 || hit == 1000 || (hit % 50000) == 0) {
+          if (hit == 1 || hit == 5 ||
+              (timeshift::telemetry::g_verbose_log_on && (hit == 100 || hit == 1000 || (hit % 50000) == 0))) {
             REXLOG_INFO("[cmdbuf] QueryBufferSpace adjusted #{}: dev=0x{:08X}, ops={}, used {} -> {}",
                         hit, device, ops, orig_used, new_used);
           }
         }
       }
-      const uint64_t qbs_dt = timeshift::telemetry::NowTicks() - cb_t0;
-      const bool is_gt = timeshift::telemetry::t_is_game_thread;
-      (is_gt ? timeshift::telemetry::g_prof_gt_cb_guest_ticks : timeshift::telemetry::g_prof_wk_cb_guest_ticks)
-          .fetch_add(gt_dt, std::memory_order_relaxed);
-      (is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks)
-          .fetch_add(qbs_dt, std::memory_order_relaxed);
-      timeshift::telemetry::g_prof_cb_qbs_ticks.fetch_add(qbs_dt, std::memory_order_relaxed);
-      timeshift::telemetry::g_prof_cb_qbs_cnt.fetch_add(1, std::memory_order_relaxed);
-      (is_gt ? timeshift::telemetry::g_prof_gt_cb_cnt : timeshift::telemetry::g_prof_wk_cb_cnt)
-          .fetch_add(1, std::memory_order_relaxed);
+      if (prof) {
+        const uint64_t qbs_dt = timeshift::telemetry::NowTicks() - cb_t0;
+        const bool is_gt = timeshift::telemetry::t_is_game_thread;
+        (is_gt ? timeshift::telemetry::g_prof_gt_cb_guest_ticks : timeshift::telemetry::g_prof_wk_cb_guest_ticks)
+            .fetch_add(gt_dt, std::memory_order_relaxed);
+        (is_gt ? timeshift::telemetry::g_prof_gt_cb_ticks : timeshift::telemetry::g_prof_wk_cb_ticks)
+            .fetch_add(qbs_dt, std::memory_order_relaxed);
+        timeshift::telemetry::g_prof_cb_qbs_ticks.fetch_add(qbs_dt, std::memory_order_relaxed);
+        timeshift::telemetry::g_prof_cb_qbs_cnt.fetch_add(1, std::memory_order_relaxed);
+        (is_gt ? timeshift::telemetry::g_prof_gt_cb_cnt : timeshift::telemetry::g_prof_wk_cb_cnt)
+            .fetch_add(1, std::memory_order_relaxed);
+      }
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[cmdbuf] sub_821BBF90 EXCEPTION: %s\n", e.what());

@@ -15,6 +15,14 @@
 #include <cstring>
 #include <thread>
 
+namespace timeshift::telemetry {
+extern bool g_perf_telemetry_on;
+}  // namespace timeshift::telemetry
+
+namespace renut::gpu {
+void RefreshJc2ShadowMode();
+}  // namespace renut::gpu
+
 namespace {
 struct FastHookBatch {
   uint32_t batch = 0;
@@ -58,9 +66,11 @@ REX_EXTERN(sub_82998650) {
   if (size > 0) {
     std::memmove(base + dst, base + src, size);
   }
-  ++t_fh_batch.memcpy_cnt;
-  t_fh_batch.memcpy_bytes += size;
-  BumpFastHookBatch();
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    ++t_fh_batch.memcpy_cnt;
+    t_fh_batch.memcpy_bytes += size;
+    BumpFastHookBatch();
+  }
 }
 
 // Xbox 360 CRT memset (914 call sites in default.xex)
@@ -72,9 +82,11 @@ REX_EXTERN(sub_82997CF0) {
   if (size > 0) {
     std::memset(base + dst, val, size);
   }
-  ++t_fh_batch.memset_cnt;
-  t_fh_batch.memset_bytes += size;
-  BumpFastHookBatch();
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    ++t_fh_batch.memset_cnt;
+    t_fh_batch.memset_bytes += size;
+    BumpFastHookBatch();
+  }
 }
 
 // D3DDevice_SetVertexShaderConstantF (XDK 2.0.9328)
@@ -93,8 +105,10 @@ REX_EXTERN(sub_821C4780) {
   std::memcpy(&pending_be, base + dev, sizeof(pending_be));
   pending_be |= __builtin_bswap64(dirty);
   std::memcpy(base + dev, &pending_be, sizeof(pending_be));
-  ++t_fh_batch.vscf_cnt;
-  BumpFastHookBatch();
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    ++t_fh_batch.vscf_cnt;
+    BumpFastHookBatch();
+  }
 }
 
 // D3DDevice_SetPixelShaderConstantF (XDK 2.0.9328)
@@ -113,8 +127,10 @@ REX_EXTERN(sub_821C4858) {
   std::memcpy(&pending_be, base + dev + 8, sizeof(pending_be));
   pending_be |= __builtin_bswap64(dirty);
   std::memcpy(base + dev + 8, &pending_be, sizeof(pending_be));
-  ++t_fh_batch.pscf_cnt;
-  BumpFastHookBatch();
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    ++t_fh_batch.pscf_cnt;
+    BumpFastHookBatch();
+  }
 }
 
 REX_EXTERN(__imp__sub_82C73140);  // ReleaseSemaphore
@@ -299,6 +315,7 @@ REX_EXTERN(sub_82C73258) {
               idx = (idx + dir + 3) % 3;
               REXCVAR_SET(renut_skip_shadows, false);
               REXCVAR_SET(jc2_shadow_mode, std::string(kShModes[idx]));
+              renut::gpu::RefreshJc2ShadowMode();
               break;
             }
             case 6: {
@@ -407,6 +424,10 @@ REX_EXTERN(sub_8233CFA0) {
 // ReleaseSemaphore(handle, count, prev_count)
 REX_EXTERN(sub_82C73140) {
   using namespace timeshift::telemetry;
+  if (!g_perf_telemetry_on) {
+    __imp__sub_82C73140(ctx, base);
+    return;
+  }
   g_prof_relsem_cnt.fetch_add(1, std::memory_order_relaxed);
   if (t_is_game_thread) {
     const uint64_t t0 = NowTicks();
@@ -421,6 +442,10 @@ REX_EXTERN(sub_82C73140) {
 // WaitForMultipleObjectsEx(count, handles, wait_all, timeout_ms, alertable)
 REX_EXTERN(sub_82C73178) {
   using namespace timeshift::telemetry;
+  if (!g_perf_telemetry_on) {
+    __imp__sub_82C73178(ctx, base);
+    return;
+  }
   const uint32_t count = ctx.r3.u32;
   const uint32_t wait_all = ctx.r5.u32;
   const uint32_t timeout_ms = ctx.r6.u32;
@@ -448,6 +473,10 @@ REX_EXTERN(sub_82C73178) {
 // WaitForSingleObjectEx(handle, timeout_ms, alertable)
 REX_EXTERN(sub_821B7BD0) {
   using namespace timeshift::telemetry;
+  if (!g_perf_telemetry_on) {
+    __imp__sub_821B7BD0(ctx, base);
+    return;
+  }
   const uint32_t timeout_ms = ctx.r4.u32;
   g_prof_wfso_cnt.fetch_add(1, std::memory_order_relaxed);
   if (timeout_ms == 0xFFFFFFFFu) g_prof_wfso_inf_cnt.fetch_add(1, std::memory_order_relaxed);
@@ -471,6 +500,10 @@ REX_EXTERN(sub_821B7BD0) {
 // QueryPerformanceCounter(LARGE_INTEGER* out)
 REX_EXTERN(sub_82C71BE0) {
   using namespace timeshift::telemetry;
+  if (!g_perf_telemetry_on) {
+    __imp__sub_82C71BE0(ctx, base);
+    return;
+  }
   g_prof_qpc_cnt.fetch_add(1, std::memory_order_relaxed);
   if (t_is_game_thread) {
     const uint64_t t0 = NowTicks();
@@ -581,61 +614,64 @@ inline void MaybeBoostWorkerPriority() {
 void __wrap___imp__NtReleaseSemaphore(PPCContext& ctx, uint8_t* base) {
   MaybeBoostWorkerPriority();
   const uint32_t h = ctx.r3.u32;
+  const bool prof = timeshift::telemetry::g_perf_telemetry_on;
   if (jc2::fast_sync::IsFastHandle(h)) {
-    g_fast_rs_hit.fetch_add(1u, std::memory_order_relaxed);
-    if (timeshift::telemetry::t_is_game_thread) {
-      if (g_gt_prio.load(std::memory_order_relaxed) < 0) {
-        s32 p = 0;
-        if (R_SUCCEEDED(svcGetThreadPriority(&p, CUR_THREAD_HANDLE))) {
-          g_gt_prio.store(p, std::memory_order_relaxed);
+    if (prof) {
+      g_fast_rs_hit.fetch_add(1u, std::memory_order_relaxed);
+      if (timeshift::telemetry::t_is_game_thread) {
+        if (g_gt_prio.load(std::memory_order_relaxed) < 0) {
+          s32 p = 0;
+          if (R_SUCCEEDED(svcGetThreadPriority(&p, CUR_THREAD_HANDLE))) {
+            g_gt_prio.store(p, std::memory_order_relaxed);
+          }
         }
-      }
-      const uint64_t t0 = timeshift::telemetry::NowTicks();
-      const uint32_t idx = jc2::fast_sync::SlotIndex(h);
-      const uint32_t gen = jc2::fast_sync::HandleGen(h);
-      auto& s = jc2::fast_sync::g_slots[idx];
-      mutexLock(&s.mtx);
-      const uint64_t t1 = timeshift::telemetry::NowTicks();
-      g_fast_rs_gt_mtx_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
-      if (s.kind != jc2::fast_sync::SyncKind::kSem || (s.gen & 0xFFFu) != gen) {
+        const uint64_t t0 = timeshift::telemetry::NowTicks();
+        const uint32_t idx = jc2::fast_sync::SlotIndex(h);
+        const uint32_t gen = jc2::fast_sync::HandleGen(h);
+        auto& s = jc2::fast_sync::g_slots[idx];
+        mutexLock(&s.mtx);
+        const uint64_t t1 = timeshift::telemetry::NowTicks();
+        g_fast_rs_gt_mtx_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
+        if (s.kind != jc2::fast_sync::SyncKind::kSem || (s.gen & 0xFFFu) != gen) {
+          mutexUnlock(&s.mtx);
+          ctx.r3.u64 = jc2::fast_sync::kStatusInvalidHandle;
+          return;
+        }
+        const int32_t rel = ctx.r4.s32;
+        if (rel < 1 ||
+            static_cast<int64_t>(s.count) + static_cast<int64_t>(rel) >
+                static_cast<int64_t>(s.max_count)) {
+          mutexUnlock(&s.mtx);
+          ctx.r3.u64 = jc2::fast_sync::kStatusSemaphoreLimitExceeded;
+          return;
+        }
+        const int32_t prev = s.count;
+        s.count += rel;
+        if (s.waiters > 0u) {
+          if (rel == 1 && s.waiters == 1u) {
+            condvarWakeOne(&s.cv);
+          } else {
+            condvarWakeAll(&s.cv);
+          }
+        }
         mutexUnlock(&s.mtx);
-        ctx.r3.u64 = jc2::fast_sync::kStatusInvalidHandle;
+        const uint64_t t2 = timeshift::telemetry::NowTicks();
+        g_fast_rs_gt_wake_ticks.fetch_add(t2 - t1, std::memory_order_relaxed);
+        if (ctx.r5.u32 != 0u) {
+          const uint32_t be_prev = __builtin_bswap32(static_cast<uint32_t>(prev));
+          std::memcpy(base + ctx.r5.u32, &be_prev, sizeof(be_prev));
+        }
+        jc2::fast_sync::NotifyMultiWaiters(s);
+        g_fast_rs_gt_multi_ticks.fetch_add(timeshift::telemetry::NowTicks() - t2,
+                                           std::memory_order_relaxed);
+        ctx.r3.u64 = jc2::fast_sync::kStatusSuccess;
         return;
       }
-      const int32_t rel = ctx.r4.s32;
-      if (rel < 1 ||
-          static_cast<int64_t>(s.count) + static_cast<int64_t>(rel) >
-              static_cast<int64_t>(s.max_count)) {
-        mutexUnlock(&s.mtx);
-        ctx.r3.u64 = jc2::fast_sync::kStatusSemaphoreLimitExceeded;
-        return;
-      }
-      const int32_t prev = s.count;
-      s.count += rel;
-      if (s.waiters > 0u) {
-        if (rel == 1 && s.waiters == 1u) {
-          condvarWakeOne(&s.cv);
-        } else {
-          condvarWakeAll(&s.cv);
-        }
-      }
-      mutexUnlock(&s.mtx);
-      const uint64_t t2 = timeshift::telemetry::NowTicks();
-      g_fast_rs_gt_wake_ticks.fetch_add(t2 - t1, std::memory_order_relaxed);
-      if (ctx.r5.u32 != 0u) {
-        const uint32_t be_prev = __builtin_bswap32(static_cast<uint32_t>(prev));
-        std::memcpy(base + ctx.r5.u32, &be_prev, sizeof(be_prev));
-      }
-      jc2::fast_sync::NotifyMultiWaiters(s);
-      g_fast_rs_gt_multi_ticks.fetch_add(timeshift::telemetry::NowTicks() - t2,
-                                         std::memory_order_relaxed);
-      ctx.r3.u64 = jc2::fast_sync::kStatusSuccess;
-      return;
     }
     ctx.r3.u64 = jc2::fast_sync::ReleaseSemaphoreFast(base, h, ctx.r4.s32, ctx.r5.u32);
     return;
   }
-  g_fast_rs_fb.fetch_add(1u, std::memory_order_relaxed);
+  if (prof) g_fast_rs_fb.fetch_add(1u, std::memory_order_relaxed);
   __real___imp__NtReleaseSemaphore(ctx, base);
 }
 
@@ -643,11 +679,15 @@ void __wrap___imp__NtWaitForSingleObjectEx(PPCContext& ctx, uint8_t* base) {
   MaybeBoostWorkerPriority();
   const uint32_t h = ctx.r3.u32;
   if (jc2::fast_sync::IsFastHandle(h)) {
-    g_fast_ws_hit.fetch_add(1u, std::memory_order_relaxed);
+    if (timeshift::telemetry::g_perf_telemetry_on) {
+      g_fast_ws_hit.fetch_add(1u, std::memory_order_relaxed);
+    }
     ctx.r3.u64 = jc2::fast_sync::WaitSingleFast(base, h, ctx.r6.u32);
     return;
   }
-  g_fast_ws_fb.fetch_add(1u, std::memory_order_relaxed);
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    g_fast_ws_fb.fetch_add(1u, std::memory_order_relaxed);
+  }
   __real___imp__NtWaitForSingleObjectEx(ctx, base);
 }
 
@@ -672,11 +712,15 @@ void __wrap___imp__NtWaitForMultipleObjectsEx(PPCContext& ctx, uint8_t* base) {
     }
   }
   if (fast_cnt == count) {
-    g_fast_wm_hit.fetch_add(1u, std::memory_order_relaxed);
+    if (timeshift::telemetry::g_perf_telemetry_on) {
+      g_fast_wm_hit.fetch_add(1u, std::memory_order_relaxed);
+    }
     ctx.r3.u64 = jc2::fast_sync::WaitMultipleAllFast(base, count, handles, wait_type, timeout_ptr);
     return;
   }
-  g_fast_wm_fb.fetch_add(1u, std::memory_order_relaxed);
+  if (timeshift::telemetry::g_perf_telemetry_on) {
+    g_fast_wm_fb.fetch_add(1u, std::memory_order_relaxed);
+  }
   if (fast_cnt == 0u) {
     __real___imp__NtWaitForMultipleObjectsEx(ctx, base);
     return;
