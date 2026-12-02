@@ -491,8 +491,35 @@ uint32_t StackedLayers(const HostTexture &t) {
   return std::max(t.depth, 2u);
 }
 
+u32 FormatComponentCount(GpuTextureFormat format) {
+  using T = GpuTextureFormat;
+  switch (format) {
+  case T::Fmt8:
+  case T::Fmt8_A:
+  case T::Fmt8_B:
+  case T::Fmt16:
+  case T::Fmt16_Expand:
+  case T::FmtDXT5A:
+    return 1;
+  case T::Fmt8_8:
+  case T::Fmt16_16:
+  case T::Fmt16_16_Expand:
+  case T::FmtDXN:
+  case T::FmtCTX1:
+    return 2;
+  case T::Fmt11_11_10:
+  case T::Fmt11_11_10_As16_16_16_16:
+  case T::Fmt10_11_11:
+  case T::Fmt10_11_11_As16_16_16_16:
+    return 3;
+  default:
+    return 4;
+  }
+}
+
 bool AllSigned(const TextureFetch &fetch) {
-  for (u32 c = 0; c < 4; ++c) {
+  const u32 count = FormatComponentCount(fetch.Format());
+  for (u32 c = 0; c < count; ++c) {
     if (fetch.Sign(c) != TextureSign::Signed)
       return false;
   }
@@ -1006,7 +1033,7 @@ uint32_t ExtraLevels(RenderScale scale) {
 // scaled 2D one.
 bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
             plume::RenderFormat rt_format, bool swap_red_blue = false, RenderScale scale = {},
-            bool host_levels = false) {
+            bool host_levels = false, u32 min_mip_levels = 1) {
 #if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::ScopedTick tex_create_tick(timeshift::telemetry::g_tex_ticks_create);
   timeshift::telemetry::g_tex_create_cnt.fetch_add(1, std::memory_order_relaxed);
@@ -1016,7 +1043,8 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   fetch.Size(width, height, depth);
   t.dimension = HostDimension(fetch);
   t.guest_format = fetch.Format();
-  t.info = GetTextureFormatInfo(fetch.Format(), AllSigned(fetch));
+  const bool is_signed = AllSigned(fetch);
+  t.info = GetTextureFormatInfo(fetch.Format(), is_signed);
   t.width = width;
   t.height = height;
   t.depth = depth;
@@ -1031,14 +1059,33 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   const u32 max_mip_level = fetch.MaxMipLevel();
   const bool has_mips = (fetch.MipPage() != 0) || packed_base || (fetch.PackedMips() && max_mip_level > 0);
   const u32 target_levels = max_mip_level > 0 ? std::min(max_mip_level + 1, size_levels) : size_levels;
-  t.mip_levels = (render_target || !has_mips || target_levels <= 1) ? 1 : target_levels;
-  if (!render_target && fetch.Dimension() == TextureDimension::Tex2D) {
-    static uint32_t mip_diagnostics = 0;
-    if (mip_diagnostics < 200) {
-      RGPU_INFO("[texture-mip] sample={} size={}x{} fetch_dword4={:08X} min={} max={} levels={} packed_base={}",
-                mip_diagnostics + 1, width, height, fetch.dword[4], fetch.MinMipLevel(), max_mip_level,
-                t.mip_levels, fetch.PackedMips());
-      ++mip_diagnostics;
+  const u32 rt_requested_levels =
+      (render_target && host_levels)
+          ? std::min(std::max(max_mip_level > 0 ? max_mip_level + 1 : 1u, min_mip_levels), size_levels)
+          : 1u;
+  t.mip_levels = render_target
+                     ? rt_requested_levels
+                     : ((!has_mips || target_levels <= 1) ? 1 : target_levels);
+  if (!render_target) {
+    const bool is_contiguous_mips = (fetch.MipPage() == 0) && !packed_base && fetch.PackedMips() && max_mip_level > 0;
+    const bool signed_subcomp = is_signed && FormatComponentCount(fetch.Format()) < 4;
+    if (fetch.Dimension() == TextureDimension::Tex2D) {
+      static uint32_t mip_diagnostics = 0;
+      if (mip_diagnostics < 200) {
+        RGPU_INFO("[texture-mip] sample={} {}x{} mip_page={:X} fmt={} signed={} min={} max={} levels={} packed_base={} contiguous={}",
+                  mip_diagnostics + 1, width, height, fetch.MipPage(), u32(fetch.Format()), is_signed,
+                  fetch.MinMipLevel(), max_mip_level, t.mip_levels, packed_base, is_contiguous_mips);
+        ++mip_diagnostics;
+      }
+    }
+    if (is_contiguous_mips || signed_subcomp) {
+      static uint32_t anomaly_logs = 0;
+      if (anomaly_logs < 16) {
+        RGPU_INFO("[texture-anomaly] #{} {}x{}x{} dim={} fmt={} mip_page={:X} packed={} max={} levels={} signed={} contiguous={}",
+                  anomaly_logs + 1, width, height, depth, u32(fetch.Dimension()), u32(fetch.Format()),
+                  fetch.MipPage(), fetch.PackedMips(), max_mip_level, t.mip_levels, is_signed, is_contiguous_mips);
+        ++anomaly_logs;
+      }
     }
   }
   t.render_target = render_target;
@@ -1053,7 +1100,7 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   const uint32_t w = scale.Size((t.width + bs - 1) / bs * bs);
   const uint32_t h = scale.Size((t.height + bs - 1) / bs * bs);
   t.extra_levels = 0;
-  if (render_target && host_levels && t.dimension == TextureDimension::Tex2D &&
+  if (render_target && host_levels && t.mip_levels == 1 && t.dimension == TextureDimension::Tex2D &&
       State().texture_mip_ps) {
     // No more than the host size has.
     const uint32_t host_levels_max = 32 - uint32_t(std::countl_zero(std::max(w, h)));
@@ -1288,7 +1335,7 @@ void CopyDepthWords(HostTexture &t, HostTexture &source) {
 // GetResolveTextureLocked; 'fetch' receives the header's fetch constant.
 HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderScale scale,
                            const d3d::TextureFetchConstant *header_format, bool depth,
-                           TextureFetch &fetch) {
+                           TextureFetch &fetch, u32 min_mip_levels = 1) {
   // banjo-nx (2026-10-19, render-thread proposal 3): no unconditional g_texture_epoch bump: Create and Retire bump it,
   // and so does a resolve target entry that changes (below).
   if (!texture_va)
@@ -1307,7 +1354,8 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
 
   auto &slot = TextureSlot(texture_va);
   if (slot && (!slot->render_target || std::memcmp(slot->desc, desc, sizeof(desc)) != 0 ||
-               !slot->texture || slot->host_format != format || slot->scale != scale)) {
+               !slot->texture || slot->host_format != format || slot->scale != scale ||
+               (!depth && slot->mip_levels < min_mip_levels))) {
     Retire(*slot);
     slot.reset();
   }
@@ -1316,7 +1364,8 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     slot->guest_va = texture_va;
     std::memcpy(slot->desc, desc, sizeof(desc));
     // A depth destination has one component, which the swizzle places.
-    if (!Create(*slot, fetch, true, format, !depth && (fetch.Swizzle() & 7) != 0, scale, !depth)) {
+    if (!Create(*slot, fetch, true, format, !depth && (fetch.Swizzle() & 7) != 0, scale, !depth,
+                depth ? 1u : min_mip_levels)) {
       RGPU_ERROR("Resolve destination {:08X}: {}x{} target creation failed", texture_va,
                  slot->width, slot->height);
       Retire(*slot);
@@ -1807,7 +1856,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       binding.stacked = resolved->stacked;
       binding.scale = resolved->scale;
       binding.lod_scale = resolved->extra_levels ? resolved->scale : RenderScale{};
-      binding.has_physical_mips = (resolved->extra_levels > 0);
+      binding.has_physical_mips = (resolved->mip_levels > 1);
       binding.gpu_written = true;
       return binding;
     }
@@ -1879,7 +1928,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   if (banjo::renut_gpu::ResolveTraceOn() && t.gpu_written && t.trace_frame != g_frame) {
     t.trace_frame = g_frame;  // banjo-nx (package 28): banjo_renut_diag_resolve_trace
     RGPU_INFO("[trace] sample resolved {:08X} ({}x{} levels {} fmt {})", texture_va, t.width, t.height,
-              t.extra_levels ? 1 + t.extra_levels : 1, u32(t.host_format));
+              t.mip_levels, u32(t.host_format));
   }
   // One that could not be made is not marked used: it goes once idle, and the
   // next bind tries again (the bindless table may have room by then).
@@ -2097,6 +2146,13 @@ HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format,
                                      const d3d::TextureFetchConstant *header_format) {
   TextureFetch fetch;
   return ResolveTarget(texture_va, format, scale, header_format, false, fetch);
+}
+
+HostTexture *GetResolveTextureLevelLocked(u32 texture_va, plume::RenderFormat format, RenderScale scale,
+                                          const d3d::TextureFetchConstant *header_format,
+                                          u32 min_mip_levels) {
+  TextureFetch fetch;
+  return ResolveTarget(texture_va, format, scale, header_format, false, fetch, min_mip_levels);
 }
 
 HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
@@ -2594,10 +2650,12 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale, b
                           : plume::RenderMipmapMode::LINEAR;
     // MaxAnisotropy stores 2..5 for ratios 2:1..16:1 (its table at 0x82003E38).
     const uint32_t aniso = fetch.Anisotropy();
-    const uint32_t min_anisotropy = MinAnisotropy();
+    const bool point_sampled =
+        (fetch.MinFilter() == TextureFilter::Point || fetch.MagFilter() == TextureFilter::Point);
+    const uint32_t min_anisotropy = point_sampled ? 1u : MinAnisotropy();
     const uint32_t guest_aniso = (aniso > 1 && aniso <= 5) ? (1u << (aniso - 1)) : 1u;
     const uint32_t max_aniso = std::max(min_anisotropy, guest_aniso);
-    desc.anisotropyEnabled = (max_aniso > 1) && (effective_max_mip > min_mip_level);
+    desc.anisotropyEnabled = !point_sampled && (max_aniso > 1) && (effective_max_mip > min_mip_level);
     desc.maxAnisotropy = desc.anisotropyEnabled ? std::min<uint32_t>(max_aniso, 16u) : 1;
     if (desc.anisotropyEnabled) {
       desc.minFilter = plume::RenderFilter::LINEAR;
@@ -2610,7 +2668,7 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale, b
   // Explicit 10-bit signed extension for Xenos LodBias (dword[4] bits 12..21, S5.5 format)
   const int32_t raw_bias = (int32_t(fetch.dword[4] << 10) >> 22);
   const float lod_bias = float(raw_bias) / 32.0f;
-  desc.mipLODBias = std::clamp(lod_bias - 0.5f, -2.0f, 0.0f);
+  desc.mipLODBias = std::clamp(lod_bias, -16.0f, 15.0f);
   desc.comparisonEnabled = false;
   desc.comparisonFunc = plume::RenderComparisonFunction::NEVER;
 

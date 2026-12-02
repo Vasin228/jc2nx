@@ -160,6 +160,10 @@ namespace renut::gpu {
 
 ChainHint g_chain_hint;  // sa2-nx (2026-10-20): draw.h
 
+HostTexture *GetResolveTextureLevelLocked(u32 texture_va, plume::RenderFormat format, RenderScale scale,
+                                          const d3d::TextureFetchConstant *header_format,
+                                          u32 min_mip_levels);
+
 namespace {
 
 // sa2-nx (2026-10-20, sa2_renut_lean_diagnostics): whether the per-draw diagnostic counts are kept (their lines are
@@ -6738,24 +6742,24 @@ void ColourReleaseHeldLocked(HostTexture &d) {
 }
 
 // The resolve's copy as ResolveStateLocked makes it for a single-sampled source, 'rect' of the source (host pixels) to
-// (host_x, host_y) of level 0: drawn (deko3d) or copied, then the destination's host levels.
+// (host_x, host_y) of 'dest_level': drawn (deko3d, level 0) or copied, then the destination's host levels (level 0).
 void CopyColourResolveLocked(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
-                             uint32_t host_y, uint32_t slice, uint32_t z) {
+                             uint32_t host_y, uint32_t slice, uint32_t z, uint32_t dest_level = 0) {
   plume::RenderCommandList *cmd = State().command_list;
   g_bound.framebuffer = nullptr;
-  if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
+  if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && dest_level == 0 && slice == 0 && z == 0 &&
       DrawResolveCopy(surface, dest, rect, host_x, host_y)) {
     // banjo-nx (2026-10-18): drawn, not copied (deko3d).
   } else {
     TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
     TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
     const plume::RenderBox box(rect.left, rect.top, rect.right, rect.bottom);
-    cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), 0, slice),
+    cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), dest_level, slice),
                            plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), host_x, host_y, z,
                            &box);
   }
   TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
-  if (!dest->extra_levels)
+  if (!dest->extra_levels || dest_level != 0)
     return;
   const plume::RenderRect dest_rect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
                                     int32_t(host_y) + (rect.bottom - rect.top));
@@ -7160,7 +7164,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           }
         }
       }
-    } else if (HostTexture *dest = GetResolveTextureLocked(
+    } else if (HostTexture *dest = GetResolveTextureLevelLocked(
                    dest_texture_va, surface->format,
                    [&]() -> RenderScale {
                      RenderScale s = surface->scale;
@@ -7187,7 +7191,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
 #endif
                      return s;
                    }(),
-                   dest_format)) {
+                   dest_format, dest_level + 1)) {
       ClearRect src;
       // A volume's slices are depth; stacked textures and cubes have layers.
       const bool volume = dest->dimension == TextureDimension::Tex3D && !dest->stacked;
@@ -7198,80 +7202,86 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       if (fits && banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
         // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
         banjo::renut_gpu::CountSkippedResolve(false);
-      } else if (fits) {
-        dest->resolve_signature = sig;
-        g_bound.framebuffer = nullptr;
-        // The destination uses its own resolve scale (1x for unscaled HDR subpasses, otherwise surface->scale).
+      } else if (fits && dest_level < dest->mip_levels) {
         const bool same_scale = (dest->scale == surface->scale);
         plume::RenderRect rect = same_scale
                                      ? ScaleRect(plume::RenderRect(src.x1, src.y1, src.x2, src.y2), surface->scale)
                                      : plume::RenderRect(src.x1, src.y1, src.x2, src.y2);
         const uint32_t host_x = same_scale ? uint32_t(surface->scale.Coord(dest_x)) : uint32_t(dest_x);
         const uint32_t host_y = same_scale ? uint32_t(surface->scale.Coord(dest_y)) : uint32_t(dest_y);
-        // At a fractional scale the source rect, rounded at its own edges, can
-        // pass the destination's host size by a texel.
-        rect.right = std::min(rect.right, rect.left + int32_t(dest->alloc_width - host_x));
-        rect.bottom = std::min(rect.bottom, rect.top + int32_t(dest->alloc_height - host_y));
-        const plume::RenderRect dest_rect(int32_t(host_x), int32_t(host_y),
-                                          int32_t(host_x) + (rect.right - rect.left),
-                                          int32_t(host_y) + (rect.bottom - rect.top));
-        const bool multisampled = surface->samples != plume::RenderSampleCount::COUNT_1;
-        // sa2-nx (2026-10-28, sa2_renut_colour_handover): left in the target's image, or (single-sampled)
-        // copied as before (CopyColourResolveLocked: drawn or copied, then the host levels).
-        const bool handed = same_scale && ColourHandOverResolveLocked(surface, dest, src, dest_x, dest_y, slice, z);
-        if (handed) {
-          // banjo::renut_gpu::CountHandOver(0) counted it
-        } else if (!multisampled) {
-          CopyColourResolveLocked(surface, dest, rect, host_x, host_y, slice, z);
-        } else {
-          if (dest->extra_levels && IsVulkan()) {
-            // A destination with host levels takes it through a single-level
-            // target (ResolveStagingLocked): plume's Vulkan resolve writes every
-            // level of its destination (D3D12's writes level 0 only, and
-            // resolves in place below). Without one (device lost) nothing of
-            // the resolve lands.
-            if (HostTexture *staging = ResolveStagingLocked(dest)) {
-              TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
-              TransitionTextureLocked(staging, plume::RenderTextureLayout::RESOLVE_DEST);
-              cmd->resolveTextureRegion(staging->texture.get(), host_x, host_y,
-                                        surface->texture.get(), &rect);
-              TransitionTextureLocked(staging, plume::RenderTextureLayout::COPY_SOURCE);
-              TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
-              const plume::RenderBox box(dest_rect.left, dest_rect.top, dest_rect.right,
-                                         dest_rect.bottom);
-              cmd->copyTextureRegion(
-                  plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), 0, slice),
-                  plume::RenderTextureCopyLocation::Subresource(staging->texture.get()), host_x,
-                  host_y, z, &box);
-            }
+        const uint32_t level_alloc_w = std::max(1u, dest->alloc_width >> dest_level);
+        const uint32_t level_alloc_h = std::max(1u, dest->alloc_height >> dest_level);
+        if (host_x < level_alloc_w && host_y < level_alloc_h) {
+          dest->resolve_signature = sig;
+          g_bound.framebuffer = nullptr;
+          // At a fractional scale the source rect, rounded at its own edges, can
+          // pass the destination's host size by a texel.
+          rect.right = std::min(rect.right, rect.left + int32_t(level_alloc_w - host_x));
+          rect.bottom = std::min(rect.bottom, rect.top + int32_t(level_alloc_h - host_y));
+          const plume::RenderRect dest_rect(int32_t(host_x), int32_t(host_y),
+                                            int32_t(host_x) + (rect.right - rect.left),
+                                            int32_t(host_y) + (rect.bottom - rect.top));
+          const bool multisampled = surface->samples != plume::RenderSampleCount::COUNT_1;
+          if (dest_level > 0 && (dest->colour_from || dest->colour_current))
+            ColourMaterialiseLocked(*dest);
+          // sa2-nx (2026-10-28, sa2_renut_colour_handover): left in the target's image, or (single-sampled)
+          // copied as before (CopyColourResolveLocked: drawn or copied, then the host levels).
+          const bool handed = dest_level == 0 && same_scale &&
+                              ColourHandOverResolveLocked(surface, dest, src, dest_x, dest_y, slice, z);
+          if (handed) {
+            // banjo::renut_gpu::CountHandOver(0) counted it
+          } else if (!multisampled) {
+            CopyColourResolveLocked(surface, dest, rect, host_x, host_y, slice, z, dest_level);
           } else {
-            TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
-            TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);
-            cmd->resolveTextureRegion(dest->texture.get(), host_x, host_y, surface->texture.get(),
-                                      &rect);
-          }
-          TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
-          if (dest->extra_levels && LazyResolveMipsOn()) {
-            // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips): made where they are read (FlushResolveMipsLocked). The
-            // texture memos and the chain's reused texture words skip BindTextureLocked while g_texture_epoch holds: the
-            // first pending region bumps it, so the next draw that samples the texture binds it (any bind since makes
-            // the levels, so one still pending has had none).
-            const plume::RenderRect &p = dest->mips_rect;
-            if (dest->mips_pending) {
-              dest->mips_rect = plume::RenderRect(std::min(p.left, dest_rect.left), std::min(p.top, dest_rect.top),
-                                                  std::max(p.right, dest_rect.right),
-                                                  std::max(p.bottom, dest_rect.bottom));
+            if (dest_level > 0 || (dest->extra_levels && IsVulkan())) {
+              // A destination with host levels (or non-zero mip level) takes it through a single-level
+              // target (ResolveStagingLocked): plume's Vulkan resolve writes every
+              // level of its destination (D3D12's writes level 0 only, and
+              // resolves in place below). Without one (device lost) nothing of
+              // the resolve lands.
+              if (HostTexture *staging = ResolveStagingLocked(dest)) {
+                TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
+                TransitionTextureLocked(staging, plume::RenderTextureLayout::RESOLVE_DEST);
+                cmd->resolveTextureRegion(staging->texture.get(), host_x, host_y,
+                                          surface->texture.get(), &rect);
+                TransitionTextureLocked(staging, plume::RenderTextureLayout::COPY_SOURCE);
+                TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
+                const plume::RenderBox box(dest_rect.left, dest_rect.top, dest_rect.right,
+                                           dest_rect.bottom);
+                cmd->copyTextureRegion(
+                    plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), dest_level, slice),
+                    plume::RenderTextureCopyLocation::Subresource(staging->texture.get()), host_x,
+                    host_y, z, &box);
+              }
             } else {
-              dest->mips_rect = dest_rect;
-              dest->mips_pending = true;
-              ++g_texture_epoch;
+              TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
+              TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);
+              cmd->resolveTextureRegion(dest->texture.get(), host_x, host_y, surface->texture.get(),
+                                        &rect);
             }
-          } else if (dest->extra_levels) {
-            UpdateResolveMipsLocked(dest, dest_rect);
-            // The draw path binds its own layout, pipeline and viewport again.
-            g_bound.pipeline = nullptr;
-            g_bound.layout = false;
-            g_bound.viewport_set = false;
+            TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
+            if (dest_level == 0 && dest->extra_levels && LazyResolveMipsOn()) {
+              // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips): made where they are read (FlushResolveMipsLocked). The
+              // texture memos and the chain's reused texture words skip BindTextureLocked while g_texture_epoch holds: the
+              // first pending region bumps it, so the next draw that samples the texture binds it (any bind since makes
+              // the levels, so one still pending has had none).
+              const plume::RenderRect &p = dest->mips_rect;
+              if (dest->mips_pending) {
+                dest->mips_rect = plume::RenderRect(std::min(p.left, dest_rect.left), std::min(p.top, dest_rect.top),
+                                                    std::max(p.right, dest_rect.right),
+                                                    std::max(p.bottom, dest_rect.bottom));
+              } else {
+                dest->mips_rect = dest_rect;
+                dest->mips_pending = true;
+                ++g_texture_epoch;
+              }
+            } else if (dest_level == 0 && dest->extra_levels) {
+              UpdateResolveMipsLocked(dest, dest_rect);
+              // The draw path binds its own layout, pipeline and viewport again.
+              g_bound.pipeline = nullptr;
+              g_bound.layout = false;
+              g_bound.viewport_set = false;
+            }
           }
         }
       }

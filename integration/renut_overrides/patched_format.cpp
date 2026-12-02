@@ -195,9 +195,9 @@ TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) 
   case T::FmtDXT4_5_As16_16_16_16:
     return bc(F::BC3_UNORM, 16);
   case T::FmtDXT5A:
-    return bc(F::BC4_UNORM, 8);
+    return bc(is_signed ? F::BC4_SNORM : F::BC4_UNORM, 8);
   case T::FmtDXN:
-    return bc(F::BC5_UNORM, 16);
+    return bc(is_signed ? F::BC5_SNORM : F::BC5_UNORM, 16);
   case T::FmtCTX1: {
     TextureFormatInfo info{F::R8G8_UNORM, C::CTX1, 4, 8, 4 * 4 * 2, false};
     info.decoded_blocks = true;

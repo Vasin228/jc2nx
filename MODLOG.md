@@ -31,6 +31,7 @@
 | Part 6 | Foreground/Distance sRGB Balance (`p039-srgb-balance`) | Verified on Hardware | `jc2.nro` `76,974,277` B (`52` strong hooks); `jc2_srgb_textures_mode=0` default eliminates `BC1/2/3/7` foreground darkening while keeping sRGB RTs (`jc2_srgb_rt=true`, `gamma=100`); balanced near/far lighting + crisp 2D (`0` errors) |
 | Part 6 | GPU Compute Shadow Depth Export & Streaming Fix (`p040-shadow-fix`) | Verified on Hardware | `jc2.nro` `76,986,565` B (`52` strong hooks); `shadow_depth_export_cs` reads resolved `1024x1024` `R32_FLOAT` depth (`40C31A9C`) directly on GPU and writes tiled `k8in16` memexport (`2 MB`), fixing sharp near/far shadow cutoff; `DrawNeedsExportFlush` + `kSampleProbes=64` + `content_hash=0` fix terrain streaming patches; `Full` (`26.6 FPS`, `22.3ms` GPU) & `Off` (`26.7 FPS`, `20.6ms` GPU) verified (`0` errors) |
 | Part 6 | Handover Shadow Export, Grass Alpha & Strict Streaming (`p041-shadow-grass-fix`) | Verified on Hardware | `jc2.nro` `76,986,565` B (`52` strong hooks); `TryShadowDepthExportLocked` reads `DepthHandOverSlotLocked` (`handed=1`) + `COMPUTE` barrier on `handed_from->texture`, `l.alpha_to_mask_test=true` + `key.alpha_to_coverage` guard fixes blocky green grass cards, `l.exact_streams=true` + immediate `RefreshLinearLocked` fix stale terrain/texture streaming; `Full` (`24.9 FPS`, `23.7ms` GPU) & `Off` (`25.2 FPS`, `22.2ms` GPU) verified (`0` errors) |
+| Part 6 | Multi-Mip RT Resolves, Signed BC4/BC5 & Point-Filter Aniso (`p042-water-mip-fixes`) | Verified on Hardware | `jc2.nro` `76,986,565` B (`52` strong hooks); `GetResolveTextureLevelLocked` + `dest_level` routing in `ResolveStateLocked`/`CopyColourResolveLocked` (`410E34BC` `256x256` `levels 9` instead of stomping level 0), component-aware `AllSigned` + `BC4_SNORM`/`BC5_SNORM`, `Point`-filter aniso guard + unclamped `LodBias`; `540p Full` (`24.8 FPS`, `23.2ms` GPU, `0` `[texture-anomaly]`, `0` errors) |
 
 *(Parts 1–4 archived in [MODLOG_ARCHIVE_p001_p015.md](MODLOG_ARCHIVE_p001_p015.md).)*
 
@@ -299,5 +300,18 @@
     - `jc2.elf`: `2026-12-02 15:10:20`, `335,437,040` B (`SHA256=61A7E12C4910295FBB53AE937542036FEDF0DAC5C2DABDE62B05DBC2A7A5CC1E`), `52` strong hooks (`0` foreign).
     - `jc2.nro`: `2026-12-02 15:10:20`, `76,986,565` B (`SHA256=D2E94673FC7C1FF98A80A4A5BE1C5DC7A8DDB1F589D2530707403FF5DC2DF8B5`), `100%` verified on Switch.
     - Log confirmed `[shadow_export_cs] active page=10771 slot=6 handed=1 base=10171000 size=2097152` (`0` errors); `Full` (`540p`, `24.9 FPS`, `GPU 23.7 ms`) renders real dappled tree/car/Rico shadows and crisp grass blades; `Off` (`540p`, `25.2 FPS`, `GPU 22.2 ms`) renders cleanly without dynamic shadows.
-- **Next (`p042`)**:
-  1. Address remaining visual/audio backlog: black helicopter, dark/missing textures under stairs, parachute terrain LOD jitter, tank flicker, and silent `audout`.
+- **`p042-water-mip-fixes` (Multi-Mip RT Resolves, Component-Aware Signed Formats, Point-Filter Aniso & LodBias)**:
+  - **Root Cause**:
+    1. `Create` forced `render_target` textures to `t.mip_levels = 1`, and `ResolveStateLocked` / `CopyColourResolveLocked` ignored `dest_level`, so JC2's 9-level `256x256` mip-pyramid resolves (`410E34BC` levels `0..8`) overwrote the top-left corner of level 0 every frame.
+    2. `AllSigned` checked all 4 sign bits unconditionally, missing signed 1/2/3-component textures (`FmtDXN`/`FmtDXT5A`/`Fmt8_8`/`Fmt16_16`), and `patched_format.cpp` mapped `FmtDXT5A`/`FmtDXN` only to `UNORM`.
+    3. `SamplerSlotUncached` forced `MinAnisotropy()` (`4x` + `LINEAR`) onto `Point`-filtered lookup/index textures and clamped `mipLODBias` to `[-2.0, 0.0]` with a `-0.5` bias.
+  - **Fix**:
+    - `patched_textures.cpp` / `patched_draw.cpp`: Added `GetResolveTextureLevelLocked(..., min_mip_levels)`, `Create(..., min_mip_levels)` multi-mip RT allocation (`t.extra_levels` gated to `t.mip_levels == 1`), `dest_level`-aware `ResolveStateLocked` & `CopyColourResolveLocked` (materialising colour handover before `dest_level > 0`, staging MSAA `dest_level > 0`), and `has_physical_mips = (resolved->mip_levels > 1)`.
+    - `patched_textures.cpp` / `patched_format.cpp`: Added `FormatComponentCount` to `AllSigned` and wired `BC4_SNORM`/`BC5_SNORM` for signed `FmtDXT5A`/`FmtDXN`.
+    - `patched_textures.cpp`: Guarded `anisotropyEnabled` / `MinAnisotropy()` against `Point`-filtered textures, restored `mipLODBias` clamp `[-16.0, 15.0]`, and upgraded `[texture-mip]`/`[texture-anomaly]` diagnostics.
+  - **Build & Switch Verification (`p042-water-mip-fixes`, `583` log lines, `0` errors)**:
+    - `jc2.elf`: `2026-12-02 16:13:58`, `335,473,616` B (`SHA256=A52D4151149F57A9C8685336A77BBE859C09607D04863EAADC72A6685EBC9BA2`), `52` strong hooks (`0` foreign).
+    - `jc2.nro`: `2026-12-02 16:13:59`, `76,986,565` B (`SHA256=F102A39B6E096EAFE7341BBDDA923625585082CBC43AF4937551F91EA272170B`), `100%` verified on Switch.
+    - Frame 1500 trace confirmed `[trace] sample resolved 410E34BC (256x256 levels 9 fmt 20)`, `[shadow_export_cs] active page=10771 slot=6 handed=1 base=10171000 size=2097152`, `0` `[texture-anomaly]` hits, and `540p Full` `24.8 FPS` (`GPU 23.2 ms`) with `0` errors.
+- **Next (`p043`)**:
+  1. Have the user verify waterfall and far ocean horizon scenes on Switch (`p042`), and address any remaining visual/audio backlog (black helicopter, dark/missing under-stairs textures, parachute terrain LOD jitter, tank flicker, silent `audout`).
