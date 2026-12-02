@@ -49,15 +49,15 @@ REXCVAR_DEFINE_BOOL(renut_audio_reverb, false, "JC2/Audio",
                     "Audio reverb toggle");
 REXCVAR_DEFINE_BOOL(jc2_srgb_textures, false, "JC2/Renderer",
                     "Enable sRGB texture views for Gamma-signed textures");
-REXCVAR_DEFINE_INT32(jc2_srgb_textures_mode, 0, "JC2/Renderer",
+REXCVAR_DEFINE_INT32(jc2_srgb_textures_mode, 3, "JC2/Renderer",
                      "sRGB texture mode (0=off, 1=all, 2=tiled_non_rt, 3=bc_non_rt)");
-REXCVAR_DEFINE_BOOL(jc2_srgb_rt, false, "JC2/Renderer",
+REXCVAR_DEFINE_BOOL(jc2_srgb_rt, true, "JC2/Renderer",
                     "Enable sRGB render targets for Fmt8_8_8_8_Gamma");
 REXCVAR_DEFINE_BOOL(jc2_draw_resolves, false, "JC2/Renderer",
                     "Draw color resolves instead of copying on Deko3D");
 REXCVAR_DEFINE_BOOL(jc2_alpha_spec, true, "JC2/Renderer",
                     "Enable alpha test specialization constants");
-REXCVAR_DEFINE_INT32(jc2_output_gamma_pct, 72, "JC2/Renderer",
+REXCVAR_DEFINE_INT32(jc2_output_gamma_pct, 100, "JC2/Renderer",
                      "Output gamma exponent in percent (100=1.0 passthrough, 72=0.72 brighter)");
 REXCVAR_DEFINE_BOOL(jc2_resolve_skip, true, "JC2/Renderer",
                     "Skip unchanged resolves");

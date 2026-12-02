@@ -15,9 +15,8 @@ bool Jc2SrgbRtOn();
 plume::RenderFormat ColorTargetFormat(GpuColorFormat format) {
   switch (format) {
   case GpuColorFormat::Fmt8_8_8_8:
-    return plume::RenderFormat::R8G8B8A8_UNORM;
   case GpuColorFormat::Fmt8_8_8_8_Gamma:
-    return (IsDeko3D() && Jc2SrgbRtOn()) ? plume::RenderFormat::R8G8B8A8_TYPELESS : plume::RenderFormat::R8G8B8A8_UNORM;
+    return plume::RenderFormat::R8G8B8A8_UNORM;
   case GpuColorFormat::Fmt2_10_10_10:
     return plume::RenderFormat::R16G16B16A16_UNORM;
   case GpuColorFormat::Fmt2_10_10_10_Float:

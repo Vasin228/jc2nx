@@ -68,7 +68,7 @@ set(jc2_core_sources
     "${JC2_GPU}/render/graphics_options.cpp"
     "${JC2_GPU}/render/pipeline.cpp"
     "${JC2_GPU}/render/shader_library.cpp"
-    "${JC2_GPU}/render/surfaces.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/renut_overrides/patched_surfaces.cpp"
     "${JC2_GPU}/render/texture_layout.cpp"
     "${JC2_ROOT}/integration/renut_overrides/patched_textures.cpp"
     "${JC2_GPU}/render/upload_ring.cpp"

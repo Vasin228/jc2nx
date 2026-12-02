@@ -499,6 +499,13 @@ bool AllSigned(const TextureFetch &fetch) {
   return true;
 }
 
+bool FetchHasGammaSign(const TextureFetch &fetch) {
+  if (!IsDeko3D() || AllSigned(fetch))
+    return false;
+  return fetch.Sign(0) == TextureSign::Gamma || fetch.Sign(1) == TextureSign::Gamma ||
+         fetch.Sign(2) == TextureSign::Gamma;
+}
+
 bool WantsSrgb(const TextureFetch &fetch) {
   const int mode = Jc2SrgbTexturesMode();
   if (mode == 0 || !IsDeko3D() || AllSigned(fetch))
@@ -1782,7 +1789,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         fx->float_sampled = resolved->words != nullptr;
       }
       binding.dimension = resolved->dimension;
-      const bool resolved_srgb = want_srgb && (!resolved->render_target || Jc2SrgbRtOn());
+      const bool resolved_srgb =
+          resolved->render_target ? (Jc2SrgbRtOn() && FetchHasGammaSign(fetch)) : want_srgb;
       binding.slot = SlotForSwizzle(*resolved, swizzle, resolved_srgb);
 #if defined(TIMESHIFT_RECOMP)
       {
@@ -1982,7 +1990,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     fx->float_sampled = t.words != nullptr;
   }
   binding.dimension = t.dimension;
-  const bool tex_want_srgb = want_srgb && (!t.render_target || Jc2SrgbRtOn());
+  const bool tex_want_srgb =
+      t.render_target ? (Jc2SrgbRtOn() && FetchHasGammaSign(fetch)) : want_srgb;
   binding.slot = SlotForSwizzle(t, swizzle, tex_want_srgb);
 #if defined(TIMESHIFT_RECOMP)
   {

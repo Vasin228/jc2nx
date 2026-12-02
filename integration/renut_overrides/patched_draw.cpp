@@ -1231,6 +1231,7 @@ struct Targets {
 }  // namespace
 int Jc2ShadowMode();
 bool Jc2DiagDrawCountsOn();
+uint8_t SurfaceSrgbMaskLocked(HostSurface *const *colors, uint32_t color_count);
 namespace {
 inline bool IsShadow1024DepthOnly(const Targets &t) {
   return !t.color_count && t.depth && t.depth->width == 1024u && t.depth->height == 1024u;
@@ -1374,6 +1375,7 @@ bool BindTargets(const Targets &t, bool depth_read_only = false) {
     HostSurface *colors[d3d::kMaxRenderTargets] = {};
     uint32_t count = 0;
     HostSurface *depth = nullptr;
+    uint8_t srgb_mask = 0;
     uint64_t surface_epoch = 0, framebuffer_epoch = 0;
     plume::RenderFramebuffer *framebuffer = nullptr;
   };
@@ -1381,8 +1383,10 @@ bool BindTargets(const Targets &t, bool depth_read_only = false) {
   static const bool fb_reuse = REXCVAR_GET(sa2_renut_chain_reuse);
   static const bool fb_verify = fb_reuse && REXCVAR_GET(sa2_renut_chain_reuse_verify);
   const uint64_t surface_epoch = SurfaceEpochLocked(), framebuffer_epoch = FramebufferEpochLocked();
+  const uint8_t cur_srgb_mask = fb_reuse ? ::renut::gpu::SurfaceSrgbMaskLocked(t.colors, t.color_count) : 0;
   bool same = fb_reuse && last.framebuffer && last.count == t.color_count && last.depth == t.depth &&
-              last.surface_epoch == surface_epoch && last.framebuffer_epoch == framebuffer_epoch;
+              last.srgb_mask == cur_srgb_mask && last.surface_epoch == surface_epoch &&
+              last.framebuffer_epoch == framebuffer_epoch;
   for (uint32_t i = 0; same && i < t.color_count; ++i)
     same = last.colors[i] == t.colors[i];
   if (same && g_bound.framebuffer == last.framebuffer && g_bound.framebuffer_depth_ro == depth_read_only &&
@@ -1421,6 +1425,7 @@ bool BindTargets(const Targets &t, bool depth_read_only = false) {
         last.colors[i] = i < t.color_count ? t.colors[i] : nullptr;
       last.count = t.color_count;
       last.depth = t.depth;
+      last.srgb_mask = cur_srgb_mask;
       last.surface_epoch = SurfaceEpochLocked();
       last.framebuffer_epoch = FramebufferEpochLocked();
       last.framebuffer = framebuffer;
