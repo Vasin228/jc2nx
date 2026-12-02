@@ -190,7 +190,7 @@ def build_common_flags(sdk_dir: Path, renut_up: Path, gen_inc: Path) -> list[str
         '-march=armv8-a+crc+crypto', '-mtune=cortex-a57', '-mtp=soft',
         '-ftls-model=local-exec', '-ffunction-sections', '-fdata-sections',
         '-D__SWITCH__', '-DNDEBUG', '-std=gnu++23', '-fPIE',
-        '-fno-math-errno', '-fno-trapping-math', '-ffp-contract=fast',
+        '-fno-math-errno', '-ffp-contract=off', '-fno-strict-aliasing',
         '-DFMT_HEADER_ONLY', '-DNX',
         '-DRENUT_RECOMP', '-DTIMESHIFT_RECOMP',
         '-DTIMESHIFT_DEV_BUILD=0', '-DTIMESHIFT_DETAILED_TELEMETRY=0',

@@ -73,6 +73,7 @@ REXCVAR_DEFINE_BOOL(jc2_verbose_log, false, "JC2/Diag",
                     "Enable periodic hot-path diagnostic logs");
 
 extern "C" const bool g_banjo_store_cards = false;
+extern "C" unsigned char g_rex_atomic_legacy_barrier = 0;
 
 namespace timeshift::telemetry {
 bool g_perf_telemetry_on = true;

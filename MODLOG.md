@@ -25,6 +25,7 @@
 | Part 6 | RenderThread Hot-Path Opt (`p034-rt-opt`) | Verified on Hardware | `jc2.nro` `87,222,469` B (`51` strong hooks); `TargetsReuse` `30%->99%` + fast `BindTargets`, `memexport` bbox + tex check memo, `skip_fetch_upload`, 64-slot decl memo, `PushFloatConstants` NEON, `Deko3DBindUniform` hoist, `jc2_perf_telemetry` toggle; **`rt_busy 26.0->20.2ms` (`-22%`), `draw 21.60->15.82ms` (`-27%`) @ `1803` draws/f** |
 | Part 6 | Async RAM Log & `SetTexture` HLE (`p035-async-log-cpu`) | Verified on Hardware | `jc2.nro` `87,259,333` B (`51` strong hooks); fixed `p034` `6 FPS` SD-flush freeze via `Jc2RamLogSink` (UI-thread 2s flush + `jc2_verbose_log` spam gating), native `SetTexture` (`sub_821C2838`) HLE (`0.92->0.45ms`, `>2x`), atomic `Jc2ShadowMode()`, `4096`-slot tex memo, full `jc2_perf_telemetry` gating; **`25.1-26.0 FPS` (`38.5-39.9ms`, `0` SD stalls, `0` errors)** |
 | Part 6 | Offline Shader Variant Precompilation (`p035-shaders-precomp`) | Verified on Hardware | `tools/precompile_jc2_variants.py`: precompiled `7,673` `DKSH` variants (`1,549` reused + `6,124` new via `uam-host`, `0` fails, `max_scratch=0`) into `deko3d_shaders_f0.bin` (`50,122,180` B); **`7,673` variants loaded on Switch, `0` runtime `uam` compiles** |
+| Part 6 | ARM64 Guest Codegen Opt & Strict-Aliasing Fix (`p036-codegen-opt`) | Verified on Hardware | `jc2.nro` `76,966,085` B (**`-10.3` MB** vs `p035`, `51` strong hooks); 11 `sa2-nx` guest codegen passes + `-ffp-contract=off -fno-strict-aliasing`; stock docked `540p+NoShadow` steady-state `[fps-1s]`: **`25.8–26.2 FPS`** (`38.2–38.8ms`, max `40.9–43.3ms`), `720p Full`: `25.0–25.5 FPS` (`0` errors, `0` runtime `uam` compiles) |
 
 *(Parts 1–4 archived in [MODLOG_ARCHIVE_p001_p015.md](MODLOG_ARCHIVE_p001_p015.md).)*
 
@@ -231,3 +232,15 @@
     - **Switch Boot & 3D Run**: `[deko3d] DKSH cache sdmc:/switch/jc2/deko3d_shaders_f0.bin: 7673 variants` (`0` truncated bytes), **`runtime_uam_compiles = 0`** in `deko3d.log`, `0` errors/drops, intact 3D visuals (`p035_precomp.jpg`).
 - **Next (`p036`)**:
   1. Fix visual & audio bugs (black helicopter, dark/missing textures under stairs, parachute terrain LOD jitter/color mismatch, tank flicker, silent `audout`).
+- **`p036-codegen-opt` (ARM64 Guest Codegen Passes & Strict-Aliasing Fix)**:
+  - **Codegen Pipeline (`tools/run_codegen_opt.py`, `adapter/renut_tuning_shims.cpp`)**: Collected `72` hooked symbols (`0` bypassed strong hooks in `jc2.elf`) and applied 11 `sa2-nx` ARM64 guest-codegen passes across `generated/{default,pathengine}` (`pch_no_volatile`, `loop_barriers`, `pch_cold_traps`, `direct_calls`, `guest_cas` + `g_rex_atomic_legacy_barrier = 0`, `vec_byteswap`, `pch_neon_shuffles`, `float_loads`, `frame_traffic`, `loop_locals`, `leaf_locals`, `fp_sign_ops`, `single_floats`).
+  - **Strict-Aliasing Boot-Hang Fix (`tools/build_switch_app.py`)**: Replaced `-fno-trapping-math -ffp-contract=fast` with `-ffp-contract=off -fno-strict-aliasing` in `build_common_flags`. Removing `volatile` without `-fno-strict-aliasing` caused GCC `-O3` to reorder `REX_LOAD_U32(sp+84)` before `REX_STORE_U64(sp+80)` in `sub_8290FA58`, stalling boot string-table rehashing (`sub_827E52F0`/`sub_8290FCE0`) for `70+`s; verified store-before-load order in disassembly before full rebuild.
+  - **Build (`p036-codegen-opt`)**:
+    - `jc2.elf`: `2026-12-02 10:32:59`, `335,097,976` B (`SHA256=AC24D038D61632FC80B7B172781E2A25C6EAF8DC84363F02A9EAE222CD29ECE7`), `51` strong hooks (`0` foreign).
+    - `jc2.nro`: `2026-12-02 10:33:00`, `76,966,085` B (`-10.3` MB vs `p035`, `SHA256=7FDF4A5D5438B1627F6D6336198A49BAAC3B18383D9CDDE9BDFCD1113708944C`), `100%` verified on Switch.
+  - **Hardware Verification (Missile ramp, true stock docked `1020/768/1600 MHz`, `0` errors, `0` runtime `uam` compiles)**:
+    - **Test 1 (`540p + Shadows Off`, `telemetry=true`, `532` lines)**: steady-state `[fps-1s]` **`25.8–26.2 FPS`** (`38.2–38.8ms`, max `40.9–43.3ms`, `gpu=23.8–24.2ms`) vs `p035` (`25.3–26.1 FPS`, `38.3–39.6ms`, max `42.2–47.3ms`), intact visuals (`p036_540p_ok.jpg`).
+    - **Test 2 (`720p Full`, `telemetry=false`, `503` lines)**: steady-state `[fps-1s]` **`25.0–25.5 FPS`** (`39.2–40.0ms`, `gpu=31.2–32.2ms`), intact visuals (`p036_720p_ok.jpg`).
+    - **Takeaway**: Shrinking guest code by `10.3 MB` (`-11.8%`) trimmed `~0.5ms` avg (`~3–4ms` max spikes) at stock `1020 MHz`, confirming stock `30 FPS` requires either LTO / worker-audio thread trimming + `540p` tuning, or OC clocks.
+- **Next (`p037`)**:
+  1. Choose between deeper stock perf (LTO + worker/audio thread trimming) or visual/audio bug backlog (black helicopter, under-stairs textures, parachute terrain LOD jitter, tank flicker, silent `audout`).
