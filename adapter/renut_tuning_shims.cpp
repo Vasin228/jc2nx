@@ -49,7 +49,7 @@ REXCVAR_DEFINE_BOOL(renut_audio_reverb, false, "JC2/Audio",
                     "Audio reverb toggle");
 REXCVAR_DEFINE_BOOL(jc2_srgb_textures, false, "JC2/Renderer",
                     "Enable sRGB texture views for Gamma-signed textures");
-REXCVAR_DEFINE_INT32(jc2_srgb_textures_mode, 3, "JC2/Renderer",
+REXCVAR_DEFINE_INT32(jc2_srgb_textures_mode, 0, "JC2/Renderer",
                      "sRGB texture mode (0=off, 1=all, 2=tiled_non_rt, 3=bc_non_rt)");
 REXCVAR_DEFINE_BOOL(jc2_srgb_rt, true, "JC2/Renderer",
                     "Enable sRGB render targets for Fmt8_8_8_8_Gamma");

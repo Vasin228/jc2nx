@@ -7,13 +7,13 @@
 
 ---
 
-## Current Status (`p038-srgb-fix`)
+## Current Status (`p039-srgb-balance`)
 
 | Subsystem | Progress | Notes |
 |---|---|---|
 | **Static Recompilation (`default.xex` + `PathEngine.dll`)** | **Playable (`-O3` + Codegen Opt)** | `72,719` + `2,988` functions (`107 + 9` leaf vtable/text supplement) statically linked into `jc2.nro` (`77.0` MB, `-10.3` MB via 11 ARM64 codegen passes + `-ffp-contract=off -fno-strict-aliasing`) |
 | **Shader Pipeline (`Shaders_F.shader_bundle`)** | **100% Precompiled (`7,673` Variants)** | `807/807` base shaders (`7,673` precompiled `DKSH` variants in `deko3d_shaders_f0.bin`, `50.1` MB, `max_scratch=0`, `0` runtime `uam` compiles on Switch); `vs_7E0105608F89A307` memexport fast path (`16.4x`) + GPU `export_tex_untile_cs` compute untile (`0.0 ms` readback stalls) |
-| **Graphics & Gameplay (`deko3d` / `renut_engine`)** | **Full 3D + Hardware sRGB on Hardware** | Menus, cutscenes, HUD, and bright sRGB-lit 3D gameplay running on Switch (`52` strong XDK `2.0.9328` D3D9/CRT/sync hooks, shared-surface `Fmt8_8_8_8_Gamma` sRGB RT views + `BC1/2/3/7` & resolved-RT sRGB decode, native `SetRenderTarget`/`SetTexture`/`SetIndices`/`SetStreamSource`/`FastUnsetAll`/`QueryBufferSpace`, RenderThread `ChainHint` + `TargetsReuse` 99%, async RAM-buffered SD logger, Hold-`+` 11-item graphics menu, 3-mode shadows, live gamma + `FSR`/`FXAA`, live FPS/GPU HUD) |
+| **Graphics & Gameplay (`deko3d` / `renut_engine`)** | **Full 3D + Hardware sRGB on Hardware** | Menus, cutscenes, HUD, and evenly lit sRGB 3D gameplay running on Switch (`52` strong XDK `2.0.9328` D3D9/CRT/sync hooks, shared-surface `Fmt8_8_8_8_Gamma` sRGB RT views + resolved-RT sRGB decode, native `SetRenderTarget`/`SetTexture`/`SetIndices`/`SetStreamSource`/`FastUnsetAll`/`QueryBufferSpace`, RenderThread `ChainHint` + `TargetsReuse` 99%, async RAM-buffered SD logger, Hold-`+` 11-item graphics menu, 3-mode shadows, live gamma + `FSR`/`FXAA`, live FPS/GPU HUD) |
 | **Performance (Stock vs OC)** | **`~25.5–26.0 FPS` Stock Docked / `30.0 FPS` OC (`720p Full`)** | True stock docked (`1020/768/1600 MHz`): `720p Full` missile-ramp `25.1–26.0 FPS` (`31.1–31.3 ms` GPU, `~20.1 ms` RenderThread @ `1,807` draws/f); OC clocks (`~1785/1152 MHz`): `30.0 FPS` locked (`min 29.8`, `20.4 ms` GPU, `13.4 ms` RenderThread); handheld `720p Full` 4-min heavy combat: `avg 26.9 FPS` (`0` crashes across `10.1M` draws); optional `540p + FSR` and `Half`/`Off` shadows available live via Hold-`+` |
 | **Audio (`XMA2` / `FMOD` / `audout`)** | **Stream Active (Silent)** | `audout` buffers queue cleanly (`0` drops), currently silent (`peak_s16=0`, investigation pending) |
 

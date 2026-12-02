@@ -27,7 +27,8 @@
 | Part 6 | Offline Shader Variant Precompilation (`p035-shaders-precomp`) | Verified on Hardware | `tools/precompile_jc2_variants.py`: precompiled `7,673` `DKSH` variants (`1,549` reused + `6,124` new via `uam-host`, `0` fails, `max_scratch=0`) into `deko3d_shaders_f0.bin` (`50,122,180` B); **`7,673` variants loaded on Switch, `0` runtime `uam` compiles** |
 | Part 6 | ARM64 Guest Codegen Opt & Strict-Aliasing Fix (`p036-codegen-opt`) | Verified on Hardware | `jc2.nro` `76,966,085` B (**`-10.3` MB** vs `p035`, `51` strong hooks); 11 `sa2-nx` guest codegen passes + `-ffp-contract=off -fno-strict-aliasing`; stock docked `540p+NoShadow` steady-state `[fps-1s]`: **`25.8–26.2 FPS`** (`38.2–38.8ms`, max `40.9–43.3ms`), `720p Full`: `25.0–25.5 FPS` (`0` errors, `0` runtime `uam` compiles) |
 | Part 6 | Hook/Sync/Transition Bugfixes & Audio Diag (`p037-bugfixes`) | Verified on Hardware | `jc2.nro` `76,970,181` B (`52` strong hooks); hooked `SetRenderTarget` (`sub_821BFAC8`), fixed mixed `WaitAll` hang + `TexturesReuse` layout transitions; `[aud-diag]` proved JC2/XMA2 outputs real audio (`1024/1536` nonzero, `max_abs=0.369551`) while `SwitchAudoutDriver` writes zeros |
-| Part 6 | Shared-Surface Hardware sRGB Fix (`p038-srgb-fix`) | Verified on Hardware | `jc2.nro` `76,974,277` B (`52` strong hooks); shared `R8G8B8A8_UNORM` target + generation-tracked `R8G8B8A8_TYPELESS` RT view + resolved-RT sRGB decode (`FetchHasGammaSign`), `jc2_srgb_rt=true`, `mode=3`, `gamma=100`; bright natural 3D jungle + crisp 2D menus/HUD (`0` errors) |
+| Part 6 | Shared-Surface Hardware sRGB Fix (`p038-srgb-fix`) | Verified on Hardware | `jc2.nro` `76,974,277` B (`52` strong hooks); shared `R8G8B8A8_UNORM` target + generation-tracked `R8G8B8A8_TYPELESS` RT view + resolved-RT sRGB decode (`FetchHasGammaSign`), `jc2_srgb_rt=true`, `mode=3`, `gamma=100`; bright 3D + crisp 2D menus/HUD (`0` errors) |
+| Part 6 | Foreground/Distance sRGB Balance (`p039-srgb-balance`) | Verified on Hardware | `jc2.nro` `76,974,277` B (`52` strong hooks); `jc2_srgb_textures_mode=0` default eliminates `BC1/2/3/7` foreground darkening while keeping sRGB RTs (`jc2_srgb_rt=true`, `gamma=100`); balanced near/far lighting + crisp 2D (`0` errors) |
 
 *(Parts 1–4 archived in [MODLOG_ARCHIVE_p001_p015.md](MODLOG_ARCHIVE_p001_p015.md).)*
 
@@ -263,4 +264,12 @@
     - `jc2.nro`: `2026-12-02 11:37:58`, `76,974,277` B (`SHA256=1DBC61822F6FC5D281F3F870A01BDBBA1BED64F39C5DB656AD1BE47FD91F4A85`), `100%` verified on Switch.
     - **Visuals**: 2D splash/menus (`30.0 FPS`) and 2D HUD (minimap, crosshair) remain 100% intact while 3D jungle, sunlit mountain, Rico, and vehicles render bright and natural (`p038_menu_v2.jpg`, `p038_3d_v2.jpg`). Note: handheld `307.2 MHz` GPU caused the `~50 ms` GPU time at `720p`; `540p` is recommended in handheld.
 - **Next (`p039`)**:
+  1. Address remaining visual/audio backlog: black helicopter, dark/missing textures under stairs, parachute terrain LOD jitter, tank flicker, and silent `audout`.
+- **`p039-srgb-balance` (Disable `BC1/2/3/7` Foreground sRGB Crush)**:
+  - **Root Cause**: A/B hardware bisect (`testA_shadow_full.jpg` vs `testB_srgb_tex0.jpg`) proved `jc2_shadow_mode` was unrelated, while `jc2_srgb_textures_mode = 3` (`x^2.2` sRGB decode on `BC1/2/3/7` textures) darkened near textured foreground objects (dirt road, bushes, yellow car, shack, Rico) relative to distant fog-lit mountains.
+  - **Fix (`adapter/renut_tuning_shims.cpp`, `src/{jc2_main_switch,jc2_app}.cpp`)**: Changed `jc2_srgb_textures_mode` default from `3` to `0` while keeping `jc2_srgb_rt = true`, resolved-RT sRGB decode (`FetchHasGammaSign`), and `jc2_output_gamma_pct = 100`.
+  - **Build & Switch Verification (`p039-srgb-balance`, `546` log lines, `0` errors)**:
+    - `jc2.elf`: `2026-12-02 12:03:47`, `335,358,496` B (`SHA256=AC11BD9C026176A8B184742272A422C8C164575F71FE7297AE253E793F792480`), `52` strong hooks (`0` foreign).
+    - `jc2.nro`: `2026-12-02 12:03:47`, `76,974,277` B (`SHA256=B09E6CB99BC479FF3450C1E0AECC1EC850B892887E8FF8A0CD555670D7CF7B75`), `100%` verified on Switch; `p039_menu.jpg` (`30.0 FPS`) and `p039_3d.jpg` show evenly lit near foreground + distant mountains + intact 2D HUD.
+- **Next (`p040`)**:
   1. Address remaining visual/audio backlog: black helicopter, dark/missing textures under stairs, parachute terrain LOD jitter, tank flicker, and silent `audout`.
