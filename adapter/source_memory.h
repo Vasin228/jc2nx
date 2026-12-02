@@ -65,6 +65,7 @@ class DeviceSources {
   void ReclaimRecordingScratch();
   void FlushSources(uint32_t device = 0) { runtime_.FlushSources(device ? device : device_); }
   uint32_t SourceBytes() const { return source_bytes_; }
+  uint8_t* DeviceHost() const noexcept { return device_host_; }
   bool InSegment() const { return segment_; }
   bool HasOpenChunks() const noexcept {
     for (const auto& c : chunks_) {

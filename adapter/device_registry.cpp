@@ -317,13 +317,20 @@ uint32_t DeviceRegistry::Kick(uint32_t device) {
   auto lease = Acquire(device, true);
   if (!lease) return 0;
   lease->sources.Submit();
+  if (uint8_t* dh = lease->sources.DeviceHost()) {
+    return Word(std::span<const uint8_t>(dh, kDeviceBytes), 48);
+  }
   return Word(runtime_.Map(device, kDeviceBytes), 48);
 }
 
 uint32_t DeviceRegistry::PacketSpace(uint32_t device, uint32_t words) {
   auto lease = Acquire(device, true);
   if (!lease) return 0;
-  auto p = runtime_.Map(device, kDeviceBytes);
+  auto map_dev = [&]() -> std::span<uint8_t> {
+    if (uint8_t* dh = lease->sources.DeviceHost()) return {dh, kDeviceBytes};
+    return runtime_.Map(device, kDeviceBytes);
+  };
+  auto p = map_dev();
   const uint64_t bytes = uint64_t(words) * 4;
   auto available = [&] {
     const uint64_t end = Word(p, 52), cursor = Word(p, 48);
@@ -331,7 +338,7 @@ uint32_t DeviceRegistry::PacketSpace(uint32_t device, uint32_t words) {
   };
   if (bytes > available()) {
     lease->sources.Submit();
-    p = runtime_.Map(device, kDeviceBytes);
+    p = map_dev();
   }
   if (bytes > available()) {
     p[10941] |= 0x20;

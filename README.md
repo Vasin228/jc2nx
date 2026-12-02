@@ -7,21 +7,21 @@
 
 ---
 
-## Current Status (`p030`)
+## Current Status (`p033-rt-reuse`)
 
 | Subsystem | Progress | Notes |
 |---|---|---|
 | **Static Recompilation (`default.xex` + `PathEngine.dll`)** | **Playable (`-O3`)** | `72,719` + `2,988` functions (`107 + 9` leaf vtable/text supplement) statically linked into `jc2.nro` (`87.2` MB) |
-| **Shader Pipeline (`Shaders_F.shader_bundle`)** | **100% Compiled** | `807/807` unique shaders (`799` deduplicated `DKSH` variants in `deko3d_shaders_f0.bin`, `max_scratch=0`); `vs_7E0105608F89A307` memexport fast path (`16.4x`) + GPU `export_tex_untile_cs` compute untile (`0.0 ms` readback stalls) |
-| **Graphics & Gameplay (`deko3d` / `renut_engine`)** | **Full 3D on Hardware** | Menus, cutscenes, HUD, and 3D gameplay running on Switch (`50` strong XDK `2.0.9328` D3D9/CRT/sync hooks, 6 worker command-buffer devices, `thread_local` setter marks, optional `540p + FSR`, live FPS/GPU HUD) |
-| **Performance (Stock Docked `1020/768/1600 MHz`)** | **~15–25 FPS (3D)** | Menus `~30 FPS`; 3D gameplay `~15–25 FPS` depending on scene complexity and resolution (`720p` / `540p + FSR`) |
+| **Shader Pipeline (`Shaders_F.shader_bundle`)** | **100% Compiled** | `807/807` base shaders (`799` deduplicated `DKSH` variants in `deko3d_shaders_f0.bin`, `max_scratch=0`); `vs_7E0105608F89A307` memexport fast path (`16.4x`) + GPU `export_tex_untile_cs` compute untile (`0.0 ms` readback stalls); runtime `uam` variants warm-cached on SD |
+| **Graphics & Gameplay (`deko3d` / `renut_engine`)** | **Full 3D on Hardware** | Menus, cutscenes, HUD, and 3D gameplay running on Switch (`51` strong XDK `2.0.9328` D3D9/CRT/sync hooks, 6 worker command-buffer devices with native `FastUnsetAll`/`QueryBufferSpace`/`SetIndices`/`SetStreamSource`, RenderThread `ChainHint` state reuse, Hold-`+` 11-item in-game graphics menu, 3-mode shadows, live gamma + `FSR`/`FXAA`, live FPS/GPU HUD) |
+| **Performance (Stock Clocks)** | **`30.0 FPS` Locked (Docked) / `~26.9 FPS` Avg (Handheld Combat)** | Stock docked (`1020/768/1600 MHz`): menus and `720p Full` missile-ramp gameplay locked at `30.0 FPS` (`min 29.8`, `~20.4 ms` GPU, `~13.4 ms` RenderThread, `~11.8 ms` idle headroom). Handheld `720p Full` 4-min heavy combat: `avg 26.9 FPS` (`0` crashes across `10.1M` draws); optional `540p + FSR` and `Half`/`Off` shadows available live via Hold-`+` |
 | **Audio (`XMA2` / `FMOD` / `audout`)** | **Stream Active (Silent)** | `audout` buffers queue cleanly (`0` drops), currently silent (`peak_s16=0`, investigation pending) |
 
 ### Known Issues & Roadmap
-- **In-Game Settings Menu (`Hold +`)**: Porting the overlay settings menu (Resolution, FSR, Shadows `Full / Half-Rate / Off`, Far Plane, Gamma, HUD toggle, live save to `jc2.toml`) is next (`p031`).
-- **Heavy-Combat `30 FPS` Lock**: Half-rate / toggleable shadow pass (`1024x1024 depth`) and further command-buffer HLE optimization to hold `30 FPS` in dense explosions/combat at stock clocks.
-- **Visual Bugs**: Helicopter renders black (missing textures/lighting) and dark/missing textures under some stairs — queued right after `p031` performance & menu work.
-- **Audio**: Silent `audout` output (`peak_s16=0`) to be investigated.
+- **RenderThread & Combat CPU Optimization (`p034`)**: Trim `DrawStateLocked` top sub-costs (`tex=4.84 ms`, `const=4.49 ms`, `geo=3.97 ms` @ `1,718` draws) and investigate guest worker waits (`WFMO@0x829AF524`, `WFSO@0x82923910`) to keep heavy combat locked at `30 FPS`.
+- **Offline Shader Variant Precompilation**: Pre-compile runtime `uam` alpha-spec shader variants into `deko3d_shaders_f0.bin` so `300–625 ms` first-encounter compilation hitches are eliminated.
+- **Visual Bugs**: Helicopter renders black (missing textures/lighting), dark/missing textures under some stairs, parachute terrain LOD color jitter, and tank flickering when driving.
+- **Audio**: Silent `audout` output (`peak_s16=0`).
 
 ---
 
@@ -55,12 +55,17 @@ jc2-nx/
 
 Default settings ship in [`jc2.toml`](jc2.toml):
 - `clock_no_scaling = true` — prevents guest `QPC` / clock scaling overhead.
+- `renut_resolution = "720p"` — default internal rendering resolution.
 - `sa2_renut_setter_marks = true`, `sa2_renut_setter_marks_check = false` — fast dirty-bit tracking across main and worker command-buffer devices.
 - `sa2_renut_lockfree_queue = true` — lock-free render-thread submission queue.
 
-Optional visual / performance overrides you can add to `sdmc:/switch/jc2/jc2.toml`:
+**In-Game Graphics Menu (`Hold +` for `450 ms`)**:
+Open the 11-item `JC2 GRAPHICS MENU` at any time without interfering with normal pause (`short +` tap): `FPS HUD`, `FPS LOCK`, `RESOLUTION`, `FSR 1`, `FXAA`, `SHADOWS` (`Full` / `Half` / `Off`), `GAMMA`, `ANISO FILTER`, `ZCULL RST`, `DEPTH CMP RST`, and `SAVE CONFIG` (writes directly to `sdmc:/switch/jc2/jc2.toml`).
+
+Optional visual / performance overrides you can set in `sdmc:/switch/jc2/jc2.toml`:
 - `renut_resolution = "540p"` (`"Auto"`, `"720p"`, `"540p"`)
-- `renut_fsr = "EASU"` (`"Off"`, `"Low"`, `"Med"`, `"High"`, `"EASU"`)
+- `renut_fsr = "Med"` (`"Off"`, `"Low"`, `"Med"`, `"High"`, `"EASU"`)
+- `jc2_shadow_mode = 0` (`0` = `Full`, `1` = `Half`, `2` = `Off`)
 - `jc2_output_gamma_pct = 72` (output gamma percentage, default `72`)
 
 ---

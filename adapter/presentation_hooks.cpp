@@ -236,7 +236,10 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
 
       jc2::diag::g_live_diag.render_thread_stage.store(2, std::memory_order_release);
       Video::NotePresentingSwap(swap_ordinal);
+      const uint64_t pres_t0 = timeshift::telemetry::NowTicks();
       Video::Present(image.texture ? &image : nullptr);
+      timeshift::telemetry::g_prof_rt_present_ticks.fetch_add(
+          timeshift::telemetry::NowTicks() - pres_t0, std::memory_order_relaxed);
       jc2::diag::g_live_diag.render_thread_stage.store(3, std::memory_order_release);
       if (swap_ordinal == 1 || swap_ordinal == 10 || swap_ordinal == 60) {
         REXLOG_INFO("[present] RenderThread frame #{}: fb=0x{:08X}, has_tex={}, draws={}",
@@ -245,8 +248,11 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
       }
 
       {
+        const uint64_t sp_t0 = timeshift::telemetry::NowTicks();
         std::lock_guard lock(State().mutex);
         ::renut::gpu::SyncPipelineListLocked();
+        timeshift::telemetry::g_prof_rt_syncpipe_ticks.fetch_add(
+            timeshift::telemetry::NowTicks() - sp_t0, std::memory_order_relaxed);
       }
       jc2::diag::g_live_diag.render_thread_stage.store(4, std::memory_order_release);
       ::renut::gpu::MaybeReportMemory();
@@ -479,12 +485,91 @@ extern "C" void Jc2LogHeartbeatStats(uint64_t elapsed_s, uint64_t audout) {
         gt_f, gt_frame, gd_ms, gd_cnt, wd_ms, wd_cnt, gc_ms, gc_cnt, gcg_ms, wc_ms, wc_cnt, wcg_ms,
         gf_ms, gf_cnt, gsp_ms, gsq_ms);
     const double cb_beg = TicksToMs(g_prof_cb_beg_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t cb_beg_cnt = g_prof_cb_beg_cnt.exchange(0, std::memory_order_relaxed);
+    const double cb_beg_g = TicksToMs(g_prof_cb_beg_guest_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
     const double cb_end = TicksToMs(g_prof_cb_end_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t cb_end_cnt = g_prof_cb_end_cnt.exchange(0, std::memory_order_relaxed);
+    const double cb_end_g = TicksToMs(g_prof_cb_end_guest_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t u_fast = g_prof_unset_fast_cnt.exchange(0, std::memory_order_relaxed);
+    const uint64_t u_slow = g_prof_unset_slow_cnt.exchange(0, std::memory_order_relaxed);
     const double cb_run = TicksToMs(g_prof_cb_run_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t cb_run_cnt = g_prof_cb_run_cnt.exchange(0, std::memory_order_relaxed);
     const double cb_qbs = TicksToMs(g_prof_cb_qbs_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+    const uint64_t cb_qbs_cnt = g_prof_cb_qbs_cnt.exchange(0, std::memory_order_relaxed);
     REXLOG_INFO(
-        "[perf3] cb_beg={:.1f}ms cb_end={:.1f}ms cb_run={:.1f}ms cb_qbs={:.1f}ms",
-        cb_beg, cb_end, cb_run, cb_qbs);
+        "[perf3] cb_beg={:.1f}ms({},g={:.1f}ms) cb_end={:.1f}ms({},g={:.1f}ms,u={}/{}) cb_run={:.1f}ms({}) cb_qbs={:.1f}ms({})",
+        cb_beg, cb_beg_cnt, cb_beg_g, cb_end, cb_end_cnt, cb_end_g, u_fast, u_slow,
+        cb_run, cb_run_cnt, cb_qbs, cb_qbs_cnt);
+    {
+      const uint64_t cb_ops = g_prof_cb_newop_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t cb_firsts = g_prof_cb_first_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t cb_miss = g_prof_cb_cache_miss_cnt.exchange(0, std::memory_order_relaxed);
+      const double cb_mtx = TicksToMs(g_prof_cb_mtx_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const double cb_chk = TicksToMs(g_prof_cb_chk_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const double cb_cpy = TicksToMs(g_prof_cb_cpy_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const double op_div = double(std::max<uint64_t>(cb_ops, 1));
+      const double avg_plain = double(g_prof_cb_plain_chunks_sum.exchange(0, std::memory_order_relaxed)) / op_div;
+      const double avg_const = double(g_prof_cb_const_groups_sum.exchange(0, std::memory_order_relaxed)) / op_div;
+      const double arena_kb = double(g_prof_cb_arena_bytes_sum.exchange(0, std::memory_order_relaxed)) / (1024.0 * gt_div);
+      if (cb_ops || cb_miss) {
+        REXLOG_INFO(
+            "[perf-cb] ops/f={:.0f} first/f={:.1f} miss={} mtx={:.2f}ms chk={:.2f}ms cpy={:.2f}ms plain={:.1f} const={:.1f} arena={:.0f}KB/f",
+            double(cb_ops) / gt_div, double(cb_firsts) / gt_div, cb_miss, cb_mtx, cb_chk, cb_cpy,
+            avg_plain, avg_const, arena_kb);
+      }
+    }
+    {
+      const uint64_t st_tex = g_prof_set_tex_cnt.exchange(0, std::memory_order_relaxed);
+      const double st_tex_ms = TicksToMs(g_prof_set_tex_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const uint64_t st_vb = g_prof_set_vb_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t st_ib = g_prof_set_ib_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t st_ps = g_prof_set_ps_cnt.exchange(0, std::memory_order_relaxed);
+      const double st_ps_ms = TicksToMs(g_prof_set_ps_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const uint64_t st_vs = g_prof_set_vs_cnt.exchange(0, std::memory_order_relaxed);
+      const double st_vs_ms = TicksToMs(g_prof_set_vs_ticks.exchange(0, std::memory_order_relaxed)) / gt_div;
+      const uint64_t st_vdecl = g_prof_set_vdecl_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t st_vp = g_prof_set_vp_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t st_sc = g_prof_set_sc_cnt.exchange(0, std::memory_order_relaxed);
+      const uint64_t st_rt = g_prof_set_rt_cnt.exchange(0, std::memory_order_relaxed);
+      if (st_tex || st_vb || st_ib || st_ps || st_vs) {
+        REXLOG_INFO(
+            "[perf-set] tex={}({:.2f}ms) vb={} ib={} ps={}({:.2f}ms) vs={}({:.2f}ms) vdecl={} vp={} sc={} rt={}",
+            st_tex, st_tex_ms, st_vb, st_ib, st_ps, st_ps_ms, st_vs, st_vs_ms,
+            st_vdecl, st_vp, st_sc, st_rt);
+      }
+    }
+    {
+      const uint64_t rt_rep = g_prof_rt_replays.exchange(0, std::memory_order_relaxed);
+      const uint64_t rt_ops = g_prof_rt_ops.exchange(0, std::memory_order_relaxed);
+      const double rt_app = TicksToMs(g_prof_rt_apply_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const double rt_drw = TicksToMs(g_prof_rt_draw_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const double rt_cr = TicksToMs(g_prof_rt_clr_res_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const double rt_prs = TicksToMs(g_prof_rt_present_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const double rt_sp = TicksToMs(g_prof_rt_syncpipe_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      if (rt_rep || rt_ops || rt_f) {
+        REXLOG_INFO(
+            "[perf-rt] replays/f={:.1f} ops/f={:.0f} apply={:.2f}ms draw={:.2f}ms clr_res={:.2f}ms present={:.2f}ms sync_pipe={:.2f}ms",
+            double(rt_rep) / div, double(rt_ops) / div, rt_app, rt_drw, rt_cr, rt_prs, rt_sp);
+      }
+      const uint64_t dn = g_prof_draw_cnt.exchange(0, std::memory_order_relaxed);
+      const double d_tgt = TicksToMs(g_prof_draw_tgt_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const uint64_t d_tgt_h = g_prof_draw_tgt_hits.exchange(0, std::memory_order_relaxed);
+      const double d_tex = TicksToMs(g_prof_draw_tex_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const uint64_t d_tex_h = g_prof_draw_tex_hits.exchange(0, std::memory_order_relaxed);
+      const double d_geo = TicksToMs(g_prof_draw_geo_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const double d_cst = TicksToMs(g_prof_draw_const_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const double d_pip = TicksToMs(g_prof_draw_pipe_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      const uint64_t d_pip_h = g_prof_draw_pipe_hits.exchange(0, std::memory_order_relaxed);
+      const double d_cmd = TicksToMs(g_prof_draw_cmd_ticks.exchange(0, std::memory_order_relaxed)) / div;
+      if (dn > 0) {
+        const double d_div = double(dn);
+        REXLOG_INFO(
+            "[perf-draw] n/f={:.0f} tgt={:.2f}ms({:.0f}%) tex={:.2f}ms({:.0f}%) geo={:.2f}ms const={:.2f}ms pipe={:.2f}ms({:.0f}%) cmd={:.2f}ms",
+            d_div / div, d_tgt, 100.0 * double(d_tgt_h) / d_div, d_tex,
+            100.0 * double(d_tex_h) / d_div, d_geo, d_cst, d_pip,
+            100.0 * double(d_pip_h) / d_div, d_cmd);
+      }
+    }
     const uint64_t hk_mc = g_prof_hk_memcpy.exchange(0, std::memory_order_relaxed);
     const uint64_t hk_mcb = g_prof_hk_memcpy_bytes.exchange(0, std::memory_order_relaxed);
     const uint64_t hk_ms = g_prof_hk_memset.exchange(0, std::memory_order_relaxed);
@@ -523,6 +608,31 @@ extern "C" void Jc2LogHeartbeatStats(uint64_t elapsed_s, uint64_t audout) {
           "[perf5] relsem={}/gt={}:{:.1f}ms wfmo={}/gt={}:{:.1f}ms(n={},all={},inf={},z={},tmo={}) wfso={}/gt={}:{:.1f}ms(inf={},z={},tmo={}) qpc={}/gt={}:{:.1f}ms",
           rs_all, rs_gt, rs_ms, wm_all, wm_gt, wm_ms, wm_nsum, wm_wall, wm_inf, wm_z, wm_tmo,
           ws_all, ws_gt, ws_ms, ws_inf, ws_z, ws_tmo, qpc_all, qpc_gt, qpc_ms);
+      GtWaitSite waits[kMaxGtWaitSites]{};
+      const size_t nw = DrainGtWaits(waits, kMaxGtWaitSites);
+      if (nw > 0) {
+        std::sort(waits, waits + nw, [](const GtWaitSite& a, const GtWaitSite& b) {
+          return a.ticks > b.ticks;
+        });
+        char wbuf[512];
+        size_t pos = 0;
+        const size_t show = std::min<size_t>(nw, 6u);
+        for (size_t i = 0; i < show && pos + 48u < sizeof(wbuf); ++i) {
+          const auto& w = waits[i];
+          const char* kind = (w.kind == 0u) ? "WFMO" : "WFSO";
+          const int wrote = std::snprintf(
+              wbuf + pos, sizeof(wbuf) - pos, "%s%s@0x%08X:%.1fms(%.1f/f,max=%.1fms)",
+              (i == 0) ? "" : " ", kind, w.lr, TicksToMs(w.ticks) / gt_div,
+              double(w.count) / gt_div, TicksToMs(w.max_ticks));
+          if (wrote > 0) {
+            const size_t avail = sizeof(wbuf) - 1u - pos;
+            pos += (size_t(wrote) < avail) ? size_t(wrote) : avail;
+          }
+        }
+        if (pos > 0) {
+          REXLOG_INFO("[perf-wait] {}", wbuf);
+        }
+      }
     }
 #if defined(__SWITCH__)
     Jc2LogPerf5b(gt_div);

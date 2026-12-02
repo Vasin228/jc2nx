@@ -15,6 +15,40 @@
 #include <cstring>
 #include <thread>
 
+namespace {
+struct FastHookBatch {
+  uint32_t batch = 0;
+  uint32_t memcpy_cnt = 0;
+  uint64_t memcpy_bytes = 0;
+  uint32_t memset_cnt = 0;
+  uint64_t memset_bytes = 0;
+  uint32_t vscf_cnt = 0;
+  uint32_t pscf_cnt = 0;
+};
+thread_local FastHookBatch t_fh_batch{};
+
+inline void BumpFastHookBatch() noexcept {
+  if (++t_fh_batch.batch >= 256u) {
+    using namespace timeshift::telemetry;
+    if (t_fh_batch.memcpy_cnt) {
+      g_prof_hk_memcpy.fetch_add(t_fh_batch.memcpy_cnt, std::memory_order_relaxed);
+      g_prof_hk_memcpy_bytes.fetch_add(t_fh_batch.memcpy_bytes, std::memory_order_relaxed);
+    }
+    if (t_fh_batch.memset_cnt) {
+      g_prof_hk_memset.fetch_add(t_fh_batch.memset_cnt, std::memory_order_relaxed);
+      g_prof_hk_memset_bytes.fetch_add(t_fh_batch.memset_bytes, std::memory_order_relaxed);
+    }
+    if (t_fh_batch.vscf_cnt) {
+      g_prof_hk_vscf.fetch_add(t_fh_batch.vscf_cnt, std::memory_order_relaxed);
+    }
+    if (t_fh_batch.pscf_cnt) {
+      g_prof_hk_pscf.fetch_add(t_fh_batch.pscf_cnt, std::memory_order_relaxed);
+    }
+    t_fh_batch = FastHookBatch{};
+  }
+}
+}  // namespace
+
 // Xbox 360 CRT memcpy (1,759 call sites in default.xex)
 // r3 = dst, r4 = src, r5 = size -> returns r3 (dst)
 REX_EXTERN(sub_82998650) {
@@ -24,8 +58,9 @@ REX_EXTERN(sub_82998650) {
   if (size > 0) {
     std::memmove(base + dst, base + src, size);
   }
-  timeshift::telemetry::g_prof_hk_memcpy.fetch_add(1, std::memory_order_relaxed);
-  timeshift::telemetry::g_prof_hk_memcpy_bytes.fetch_add(size, std::memory_order_relaxed);
+  ++t_fh_batch.memcpy_cnt;
+  t_fh_batch.memcpy_bytes += size;
+  BumpFastHookBatch();
 }
 
 // Xbox 360 CRT memset (914 call sites in default.xex)
@@ -37,8 +72,9 @@ REX_EXTERN(sub_82997CF0) {
   if (size > 0) {
     std::memset(base + dst, val, size);
   }
-  timeshift::telemetry::g_prof_hk_memset.fetch_add(1, std::memory_order_relaxed);
-  timeshift::telemetry::g_prof_hk_memset_bytes.fetch_add(size, std::memory_order_relaxed);
+  ++t_fh_batch.memset_cnt;
+  t_fh_batch.memset_bytes += size;
+  BumpFastHookBatch();
 }
 
 // D3DDevice_SetVertexShaderConstantF (XDK 2.0.9328)
@@ -57,7 +93,8 @@ REX_EXTERN(sub_821C4780) {
   std::memcpy(&pending_be, base + dev, sizeof(pending_be));
   pending_be |= __builtin_bswap64(dirty);
   std::memcpy(base + dev, &pending_be, sizeof(pending_be));
-  timeshift::telemetry::g_prof_hk_vscf.fetch_add(1, std::memory_order_relaxed);
+  ++t_fh_batch.vscf_cnt;
+  BumpFastHookBatch();
 }
 
 // D3DDevice_SetPixelShaderConstantF (XDK 2.0.9328)
@@ -76,7 +113,8 @@ REX_EXTERN(sub_821C4858) {
   std::memcpy(&pending_be, base + dev + 8, sizeof(pending_be));
   pending_be |= __builtin_bswap64(dirty);
   std::memcpy(base + dev + 8, &pending_be, sizeof(pending_be));
-  timeshift::telemetry::g_prof_hk_pscf.fetch_add(1, std::memory_order_relaxed);
+  ++t_fh_batch.pscf_cnt;
+  BumpFastHookBatch();
 }
 
 REX_EXTERN(__imp__sub_82C73140);  // ReleaseSemaphore
@@ -392,10 +430,13 @@ REX_EXTERN(sub_82C73178) {
   if (timeout_ms == 0xFFFFFFFFu) g_prof_wfmo_inf_cnt.fetch_add(1, std::memory_order_relaxed);
   else if (timeout_ms == 0u) g_prof_wfmo_zero_cnt.fetch_add(1, std::memory_order_relaxed);
   if (t_is_game_thread) {
+    const uint32_t caller_lr = static_cast<uint32_t>(ctx.lr);
     const uint64_t t0 = NowTicks();
     __imp__sub_82C73178(ctx, base);
-    g_prof_wfmo_gt_ticks.fetch_add(NowTicks() - t0, std::memory_order_relaxed);
+    const uint64_t dt = NowTicks() - t0;
+    g_prof_wfmo_gt_ticks.fetch_add(dt, std::memory_order_relaxed);
     g_prof_wfmo_gt_cnt.fetch_add(1, std::memory_order_relaxed);
+    RecordGtWait(caller_lr, 0u, dt);
   } else {
     __imp__sub_82C73178(ctx, base);
   }
@@ -412,10 +453,13 @@ REX_EXTERN(sub_821B7BD0) {
   if (timeout_ms == 0xFFFFFFFFu) g_prof_wfso_inf_cnt.fetch_add(1, std::memory_order_relaxed);
   else if (timeout_ms == 0u) g_prof_wfso_zero_cnt.fetch_add(1, std::memory_order_relaxed);
   if (t_is_game_thread) {
+    const uint32_t caller_lr = static_cast<uint32_t>(ctx.lr);
     const uint64_t t0 = NowTicks();
     __imp__sub_821B7BD0(ctx, base);
-    g_prof_wfso_gt_ticks.fetch_add(NowTicks() - t0, std::memory_order_relaxed);
+    const uint64_t dt = NowTicks() - t0;
+    g_prof_wfso_gt_ticks.fetch_add(dt, std::memory_order_relaxed);
     g_prof_wfso_gt_cnt.fetch_add(1, std::memory_order_relaxed);
+    RecordGtWait(caller_lr, 1u, dt);
   } else {
     __imp__sub_821B7BD0(ctx, base);
   }

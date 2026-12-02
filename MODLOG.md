@@ -20,6 +20,8 @@
 | Part 6 | Sync, Setter Marks & GPU Memexport Tex (`p029`) | Verified on Hardware | `jc2.nro` `89,274,565` B (`47` strong hooks); fast Event/Sem + lockless CAS + `clock_no_scaling` + 12 D3D9 setters + `export_tex_untile_cs` GPU untile/assemble; `exp_w 17.6->0.0ms`, `exp_rb 3.7->0.0ms`, `exp_prep 4.1->0.0ms`; **3D `14.7->25.3 FPS`** (`39.5ms`, Title `37.5 FPS`), `0` setter misses |
 | Part 6 | XInput/Spinlock HLE, Worker Marks, `-O3` & `1s` Log (`p030`) | Built & Deployed | `jc2.nro` `87,177,413` B (`-2.1` MB, `50` strong hooks); `XInput*` + `sub_829AF250` spinlock HLE, `thread_local` worker setter marks (`0` misses), zero-copy `pieces[4]` untile CS, `fpcr` macro no-op + `-O3` guest, `[fps-1s]` timeline, `540p+EASU` **`27.3 FPS` (`15.8ms` GPU)** |
 | Part 6 | Hold-`+` Menu, 3-Mode Shadows & Corefix (`p031`) | Verified on Hardware | `jc2.nro` `87,181,509` B (`51` strong hooks); Hold-`+` 11-item menu + `jc2.toml` save, `Full/Half/Off` shadows, live gamma + `FSR`/`FXAA`, `sub_8233CFA0` (`TID 21`) 100%-CPU corefix; missile ramp `540p+Med+NoShadow` **`25.0-26.1 FPS`** idle (`22.3-25.4` moving, `22.0ms` GPU, `20.2ms` RT) |
+| Part 6 | Worker/CB CPU Opt & Telemetry (`p032-cb-opt`) | Verified on Hardware | `jc2.nro` `87,214,277` B (`51` strong hooks); `g_record_generation` fix (`miss=0`), `first`-op skip, native `FastUnsetAll` (`u=9903/0`), native `QueryBufferSpace`/`SetIndices`/`SetStreamSource`, 64x draw batching, `[perf-cb]`/`[perf-set]`/`[perf-rt]`/`[perf-wait]`; **`30.0 FPS` locked (`min 29.8`, `20.4ms` GPU, `13.4ms` RT, `11.8ms` `swap_q` headroom) @ `720p Full` stock**; handheld 4m combat `avg 26.9 FPS` (`gpu 32.2ms`, `0` crashes) |
+| Part 6 | RenderThread `ChainHint` Reuse & `[perf-draw]` (`p033-rt-reuse`) | Verified on Hardware | `jc2.nro` `87,218,373` B (`51` strong hooks); wired `g_chain_hint` in `Replay()` (`tgt 30%`, `tex 75%`, `pipe 84%` hit), gated `[rt_fmt]`/`gamma_tex` diag loops, 256x `[perf4]` batching, `[perf-draw]` sub-timing (`tgt 1.08ms`, `tex 4.84ms`, `geo 3.97ms`, `const 4.49ms`, `pipe 2.23ms`, `cmd 0.90ms` @ `1718` draws) |
 
 *(Parts 1–4 archived in [MODLOG_ARCHIVE_p001_p015.md](MODLOG_ARCHIVE_p001_p015.md).)*
 
@@ -170,3 +172,31 @@
     - Heavy missile-ramp `540p + FSR Med + Shadows Off`: `25.0-26.1 FPS` idle (`38.6-39.9ms`, peaks `42-48ms`), `22.3-25.4 FPS` moving/shooting (peaks `56-63ms`), `gpu_ms=22.0ms`, `rt_busy=20.2ms`, `wfmo+wfso=21.7ms` (down from `27.4ms`). Note: `FSR EASU` costs `~4.2ms` extra GPU over 1-pass `FSR Med`/`High`.
 - **Next (`p032` / Further CPU Opt)**:
   1. Cut remaining `~5-6ms` Game Thread / worker wait (`wk cb_hk=6.0ms` via native `BeginCommandBuffer`/`UnsetAll` HLE, `wk draw_hk=4.2ms`) for `30 FPS` in combat, and investigate black helicopter / under-stairs textures & silent `audout`.
+- **`p032-cb-opt` (Worker/Command-Buffer CPU Optimization & Surgical Telemetry)**:
+  - **CPU & Recording Fixes**:
+    - `integration/renut_overrides/patched_command_buffers.cpp`: Stopped bumping `g_record_generation` on buffer alloc/reuse (kept only in `ReleaseCommandBuffer`), added `EndRecording()`, and skipped 56-chunk NEON compare + `~0` constant copy on `first` op (copy only `set.vs`/`set.ps`).
+    - `adapter/command_buffer_hooks.cpp`: Added native `FastUnsetAll` (replacing emulated `sub_821BA040`) and native `QueryBufferSpace` fast path (`sub_821BBF90`).
+    - `adapter/draw_hooks.cpp` + `adapter/draw_runtime_bridge.cpp`: Added native `SetIndices` (`sub_821BF328`) and `SetStreamSource` (`sub_821BF208`) HLE, plus 64x `thread_local` batching for worker draw/frame-draw atomics.
+    - `adapter/source_memory.h` + `adapter/device_registry.cpp`: Bypassed `runtime_.Map` heap mutex in `Kick()` and `PacketSpace()` via `DeviceHost()`.
+  - **Telemetry (`perf_breakdown.h`, `presentation_hooks.cpp`, `fast_hooks.cpp`, `guest_profiler.h`)**:
+    - Added `[perf-cb]`, `[perf-set]`, `[perf-rt]`, `[perf-wait]` (top 6 GT `WFMO`/`WFSO` call sites), split `[perf3]`, and `[prof-other-act]`.
+  - **Build & Hardware Verification (`p032-cb-opt`, `720p Full`, stock docked `1020/768/1600`, `1,273` log lines, `0` errors/exceptions)**:
+    - `jc2.elf`: `2026-12-01 22:41:22`, `345,188,632` B (`SHA256=1CE36BFBB67D0C41C6F74D23721F53B3CBFD2B9FA6A07B1001C3D2E7108DB0AA`), `51` strong hooks (`0` foreign).
+    - `jc2.nro`: `2026-12-01 22:41:23`, `87,214,277` B (`SHA256=1CA32317CD83E75A054655D6951023C8E001F223261CB1813400ED1AEAC9462A`), `100%` verified on Switch.
+    - **Missile Ramp (`720p Full`)**: **`30.0 FPS` locked** (`min_fps=29.8-29.9`, `gt_frame=33.3ms`, `gpu_ms=20.3-20.5ms`, `rt_busy=13.3-13.6ms`, `swap_q=11.6-11.9ms` idle headroom; single `79.5ms` streaming hitch during movement).
+    - **Breakdown**: `wk cb_hk` `6.0 -> 1.8-2.3ms` (`g=1.0-1.3ms`), `wk draw_hk` `4.2 -> 1.9-2.2ms`, `cb_beg=0.5-0.7ms`, `cb_end=0.5-0.6ms (u=9903/0)`, `cb_run=0.3-0.5ms`, `cb_qbs=0.4-0.7ms`, `[perf-cb] miss=0 mtx=0.13-0.19ms chk=0.42ms cpy=0.34ms`, `[perf-rt] apply=0.53ms draw=10.32ms clr_res=0.09ms present=17.6-22.0ms`.
+    - **`[perf-wait]`**: `WFMO@0x829AF524:7.7-8.8ms`, `WFSO@0x82923910:3.2-3.5ms`, `WFSO@0x821EF99C:0.3-0.5ms`.
+    - **Handheld 4-Min Heavy Combat (`720p Full`, `236s`, `10.1M` draws, `0` crashes/errors)**: `avg 26.9 FPS` (`p10=22.1`, `gpu avg=32.2ms`, `max=39.6ms`, `mem_mb=3185/3189`); isolated `300-625ms` hitches to live `uam` runtime alpha-spec pixel shader compilation (`903 8u`, `909 1u`) and heavy-combat `RenderThread` (`rt_busy=25.5-26.3ms`) + GT waits (`WFMO@0x829AF524:11.6-13.7ms`, `WFSO@0x82923910:7.0-8.8ms`).
+- **Next (`p033`)**:
+  1. Fix visual/audio bugs (black helicopter, under-stairs dark/missing textures, silent `audout`) or profile `WFMO@0x829AF524` / streaming spike if combat drops appear.
+- **`p033-rt-reuse` (`ChainHint` Reuse in `Replay()`, `[perf4]` Batching & `[perf-draw]` Sub-Timing)**:
+  - `integration/renut_overrides/patched_command_buffers.cpp`: Wired `g_chain_hint` across `Replay()` (`OpKind::Draw`), tracking `op.plain_dirty` and restored target/window/vport ranges; cleared on `Clear`/`Resolve`/`Run`.
+  - `integration/renut_overrides/patched_draw.cpp`: Gated `[rt_fmt]`/`gamma_tex` diagnostic loops behind `!targets_reused` / `DiagCountsOn()`, and added 64x-batched `[perf-draw]` sub-timing (`tgt`, `tex`, `geo`, `const`, `pipe`, `cmd`).
+  - `adapter/fast_hooks.cpp` + `adapter/presentation_hooks.cpp`: Batched `[perf4]` atomics (`memcpy`/`memset`/`vscf`/`pscf`) 256x and added `[perf-draw]` heartbeat logging.
+  - **Build & Hardware Verification (`p033-rt-reuse`, `720p Full`, `1,111` log lines, `0` errors/exceptions)**:
+    - `jc2.elf`: `2026-12-01 23:28:41`, `345,243,160` B (`SHA256=FD9486DD3B88ABC4CCC184516D9020182B3F0D2AF45F1853B55F7DD3BD128C17`), `51` strong hooks (`0` foreign).
+    - `jc2.nro`: `2026-12-01 23:28:41`, `87,218,373` B (`SHA256=6F45A52FB401B8CD4EF800451A884CC864563C79DD3FABC6B0DE5CA29C5F6E47`), `100%` verified on Switch (warm `7,743,404` B shaders preserved).
+    - **`[perf-draw]` (`1718` draws/f)**: `tgt=1.08ms(30% hit)`, `tex=4.84ms(75% hit)`, `geo=3.97ms`, `const=4.49ms`, `pipe=2.23ms(84% hit)`, `cmd=0.90ms` (`rt_busy=26.0ms`, `24.2-24.4 FPS` at portable `gpu=31.4ms`, `0` visual artifacts; `[perf-wait]`: `WFMO@0x829AF524:15.9ms`, `WFSO@0x82923910:7.4ms`).
+- **Next (`p034`)**:
+  1. Optimize `DrawStateLocked` top 3 costs (`tex=4.84ms`, `const=4.49ms`, `geo=3.97ms`) and guest worker waits (`WFMO@0x829AF524`, `WFSO@0x82923910`).
+  2. Queue: offline `uam` shader variant precompilation (stop `300-625ms` runtime hitches), black helicopter, under-stairs textures, parachute terrain LOD jitter, tank flicker, silent `audout`.

@@ -114,6 +114,7 @@ struct WindowData {
   AddrHist<1024> game_lr;
   AddrHist<512> game_ctr;
   AddrHist<1024> other_lr;
+  AddrHist<512> other_act_lr;
   ThreadActivity threads[24]{};
   uint32_t thread_count = 0u;
   uint64_t ticks = 0u;
@@ -122,11 +123,13 @@ struct WindowData {
   uint64_t game_chg = 0u;
   uint32_t game_last_lr = 0u;
   uint64_t other_n = 0u;
+  uint64_t other_act_n = 0u;
 
   void Clear() noexcept {
     game_lr.Clear();
     game_ctr.Clear();
     other_lr.Clear();
+    other_act_lr.Clear();
     std::memset(threads, 0, sizeof(threads));
     thread_count = 0u;
     ticks = 0u;
@@ -135,6 +138,7 @@ struct WindowData {
     game_chg = 0u;
     game_last_lr = 0u;
     other_n = 0u;
+    other_act_n = 0u;
   }
 
   void RecordThread(uint32_t tid, uint32_t start, uint32_t lr, uint32_t ctr) noexcept {
@@ -198,6 +202,10 @@ inline void* SamplerThreadMain(void*) {
       } else if (s.lr != 0u) {
         g_live.other_lr.Add(s.lr, ctr);
         ++g_live.other_n;
+        if (s.lr != 0x821B7C08u && s.lr != 0x82C731FCu) {
+          g_live.other_act_lr.Add(s.lr, ctr);
+          ++g_live.other_act_n;
+        }
       }
     }
     if (game_lr != 0u) {
@@ -319,6 +327,10 @@ inline void FlushWindow() {
   const size_t other_cnt = s_snap.other_lr.ExtractTop(other_top);
   LogTopSlots("[prof-other-1]", other_top, 0u, other_cnt, s_snap.other_n, true);
   LogTopSlots("[prof-other-2]", other_top, 8u, other_cnt, s_snap.other_n, true);
+
+  ProfSlot other_act_top[8]{};
+  const size_t other_act_cnt = s_snap.other_act_lr.ExtractTop(other_act_top);
+  LogTopSlots("[prof-other-act]", other_act_top, 0u, other_act_cnt, s_snap.other_act_n, true);
 }
 
 }  // namespace jc2::profiler

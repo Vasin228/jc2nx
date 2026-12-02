@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 
 namespace timeshift::telemetry {
 
@@ -104,9 +106,55 @@ inline std::atomic<uint64_t> g_prof_wk_cb_cnt{0};
 inline std::atomic<uint64_t> g_prof_wk_cb_ticks{0};
 inline std::atomic<uint64_t> g_prof_wk_cb_guest_ticks{0};
 inline std::atomic<uint64_t> g_prof_cb_beg_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_beg_cnt{0};
+inline std::atomic<uint64_t> g_prof_cb_beg_guest_ticks{0};
 inline std::atomic<uint64_t> g_prof_cb_end_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_end_cnt{0};
+inline std::atomic<uint64_t> g_prof_cb_end_guest_ticks{0};
 inline std::atomic<uint64_t> g_prof_cb_run_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_run_cnt{0};
 inline std::atomic<uint64_t> g_prof_cb_qbs_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_qbs_cnt{0};
+inline std::atomic<uint64_t> g_prof_unset_fast_cnt{0};
+inline std::atomic<uint64_t> g_prof_unset_slow_cnt{0};
+inline std::atomic<uint64_t> g_prof_cb_newop_cnt{0};
+inline std::atomic<uint64_t> g_prof_cb_first_cnt{0};
+inline std::atomic<uint64_t> g_prof_cb_cache_miss_cnt{0};
+inline std::atomic<uint64_t> g_prof_cb_mtx_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_chk_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_cpy_ticks{0};
+inline std::atomic<uint64_t> g_prof_cb_plain_chunks_sum{0};
+inline std::atomic<uint64_t> g_prof_cb_const_groups_sum{0};
+inline std::atomic<uint64_t> g_prof_cb_arena_bytes_sum{0};
+inline std::atomic<uint64_t> g_prof_set_tex_cnt{0};
+inline std::atomic<uint64_t> g_prof_set_tex_ticks{0};
+inline std::atomic<uint64_t> g_prof_set_vb_cnt{0};
+inline std::atomic<uint64_t> g_prof_set_ib_cnt{0};
+inline std::atomic<uint64_t> g_prof_set_vdecl_cnt{0};
+inline std::atomic<uint64_t> g_prof_set_ps_cnt{0};
+inline std::atomic<uint64_t> g_prof_set_ps_ticks{0};
+inline std::atomic<uint64_t> g_prof_set_vs_cnt{0};
+inline std::atomic<uint64_t> g_prof_set_vs_ticks{0};
+inline std::atomic<uint64_t> g_prof_set_vp_cnt{0};
+inline std::atomic<uint64_t> g_prof_set_sc_cnt{0};
+inline std::atomic<uint64_t> g_prof_set_rt_cnt{0};
+inline std::atomic<uint64_t> g_prof_rt_replays{0};
+inline std::atomic<uint64_t> g_prof_rt_ops{0};
+inline std::atomic<uint64_t> g_prof_rt_apply_ticks{0};
+inline std::atomic<uint64_t> g_prof_rt_draw_ticks{0};
+inline std::atomic<uint64_t> g_prof_rt_clr_res_ticks{0};
+inline std::atomic<uint64_t> g_prof_rt_present_ticks{0};
+inline std::atomic<uint64_t> g_prof_rt_syncpipe_ticks{0};
+inline std::atomic<uint64_t> g_prof_draw_cnt{0};
+inline std::atomic<uint64_t> g_prof_draw_tgt_ticks{0};
+inline std::atomic<uint64_t> g_prof_draw_tgt_hits{0};
+inline std::atomic<uint64_t> g_prof_draw_tex_ticks{0};
+inline std::atomic<uint64_t> g_prof_draw_tex_hits{0};
+inline std::atomic<uint64_t> g_prof_draw_geo_ticks{0};
+inline std::atomic<uint64_t> g_prof_draw_const_ticks{0};
+inline std::atomic<uint64_t> g_prof_draw_pipe_ticks{0};
+inline std::atomic<uint64_t> g_prof_draw_pipe_hits{0};
+inline std::atomic<uint64_t> g_prof_draw_cmd_ticks{0};
 inline std::atomic<uint64_t> g_prof_gt_fw_cnt{0};
 inline std::atomic<uint64_t> g_prof_gt_fw_ticks{0};
 inline std::atomic<uint64_t> g_prof_gt_swap_pre_ticks{0};
@@ -180,5 +228,56 @@ struct PerfScope {
     }
   }
 };
+
+struct GtWaitSite {
+  uint32_t lr = 0;
+  uint8_t kind = 0;  // 0=WFMO, 1=WFSO
+  uint32_t count = 0;
+  uint64_t ticks = 0;
+  uint64_t max_ticks = 0;
+};
+
+inline constexpr size_t kMaxGtWaitSites = 16;
+inline std::mutex g_gt_wait_mtx;
+inline GtWaitSite g_gt_wait_sites[kMaxGtWaitSites]{};
+
+inline void RecordGtWait(uint32_t lr, uint8_t kind, uint64_t dt_ticks) noexcept {
+  std::lock_guard<std::mutex> lock(g_gt_wait_mtx);
+  size_t empty_idx = kMaxGtWaitSites;
+  for (size_t i = 0; i < kMaxGtWaitSites; ++i) {
+    GtWaitSite& s = g_gt_wait_sites[i];
+    if (s.lr == lr && s.kind == kind) {
+      ++s.count;
+      s.ticks += dt_ticks;
+      if (dt_ticks > s.max_ticks) s.max_ticks = dt_ticks;
+      return;
+    }
+    if (s.lr == 0u && empty_idx == kMaxGtWaitSites) {
+      empty_idx = i;
+    }
+  }
+  if (empty_idx < kMaxGtWaitSites) {
+    GtWaitSite& s = g_gt_wait_sites[empty_idx];
+    s.lr = lr;
+    s.kind = kind;
+    s.count = 1u;
+    s.ticks = dt_ticks;
+    s.max_ticks = dt_ticks;
+  }
+}
+
+inline size_t DrainGtWaits(GtWaitSite* out, size_t max_out) noexcept {
+  std::lock_guard<std::mutex> lock(g_gt_wait_mtx);
+  size_t n = 0;
+  for (size_t i = 0; i < kMaxGtWaitSites; ++i) {
+    if (g_gt_wait_sites[i].lr != 0u && g_gt_wait_sites[i].count > 0u) {
+      if (n < max_out) {
+        out[n++] = g_gt_wait_sites[i];
+      }
+      g_gt_wait_sites[i] = GtWaitSite{};
+    }
+  }
+  return n;
+}
 
 }  // namespace timeshift::telemetry

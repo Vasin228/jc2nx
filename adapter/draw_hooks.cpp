@@ -68,6 +68,36 @@ void PutWord(uint8_t* base, uint32_t address, uint32_t value) {
   base[at + 2] = uint8_t(value >> 8);
   base[at + 3] = uint8_t(value);
 }
+
+struct WkDrawBatch {
+  uint64_t ticks = 0;
+  uint32_t cnt = 0;
+};
+thread_local WkDrawBatch t_wk_draw{};
+
+struct DrawProfScope {
+  bool is_gt;
+  bool active;
+  uint64_t t0;
+  explicit DrawProfScope(bool gt, bool enable = true) noexcept
+      : is_gt(gt), active(enable), t0(enable ? timeshift::telemetry::NowTicks() : 0) {}
+  ~DrawProfScope() {
+    if (!active) return;
+    const uint64_t dt = timeshift::telemetry::NowTicks() - t0;
+    if (is_gt) {
+      timeshift::telemetry::g_prof_gt_draw_ticks.fetch_add(dt, std::memory_order_relaxed);
+      timeshift::telemetry::g_prof_gt_draw_cnt.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      t_wk_draw.ticks += dt;
+      if (++t_wk_draw.cnt >= 64u) {
+        timeshift::telemetry::g_prof_wk_draw_ticks.fetch_add(t_wk_draw.ticks, std::memory_order_relaxed);
+        timeshift::telemetry::g_prof_wk_draw_cnt.fetch_add(t_wk_draw.cnt, std::memory_order_relaxed);
+        t_wk_draw.ticks = 0;
+        t_wk_draw.cnt = 0;
+      }
+    }
+  }
+};
 }  // namespace
 
 namespace timeshift::renderer {
@@ -82,9 +112,7 @@ REX_EXTERN(sub_82C76C38) {  // DrawVertices
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope draw_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
+    DrawProfScope draw_prof(is_gt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -125,9 +153,7 @@ REX_EXTERN(sub_82C77028) {  // DrawIndexedVertices
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope draw_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
+    DrawProfScope draw_prof(is_gt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -169,9 +195,7 @@ REX_EXTERN(sub_82C76B98) {  // DrawIndexedVerticesUP
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope draw_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
+    DrawProfScope draw_prof(is_gt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -215,10 +239,7 @@ REX_EXTERN(sub_82C761E8) {  // BeginVertices
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope draw_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt,
-        !is_nested);
+    DrawProfScope draw_prof(is_gt, !is_nested);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, is_nested, owned);
     if (!owned) {
@@ -268,10 +289,7 @@ REX_EXTERN(sub_82C76680) {  // BeginIndexedVertices
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope draw_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt,
-        !is_nested);
+    DrawProfScope draw_prof(is_gt, !is_nested);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, is_nested, owned);
     if (!owned) {
@@ -328,9 +346,7 @@ REX_EXTERN(sub_821D88F0) {  // ClearF
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope draw_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
+    DrawProfScope draw_prof(is_gt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -360,9 +376,7 @@ REX_EXTERN(sub_821CFDE8) {  // Resolve
       return;
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
-    timeshift::telemetry::PerfScope draw_prof(
-        is_gt ? timeshift::telemetry::g_prof_gt_draw_ticks : timeshift::telemetry::g_prof_wk_draw_ticks,
-        is_gt ? &timeshift::telemetry::g_prof_gt_draw_cnt : &timeshift::telemetry::g_prof_wk_draw_cnt);
+    DrawProfScope draw_prof(is_gt);
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -421,11 +435,82 @@ constexpr sa2::renut::ChunkBits kJc2BitsScissor =
 constexpr sa2::renut::ChunkBits kJc2BitsPixelShader = sa2::renut::MarkBits(12868u, 4u);
 constexpr sa2::renut::ChunkBits kJc2BitsVertexShader = sa2::renut::MarkBits(12872u, 4u);
 
-template <sa2::renut::ChunkBits Bits>
+struct SetterProfBatch {
+  uint32_t batch = 0;
+  uint32_t tex_cnt = 0;
+  uint64_t tex_ticks = 0;
+  uint32_t vb_cnt = 0;
+  uint32_t ib_cnt = 0;
+  uint32_t vdecl_cnt = 0;
+  uint32_t ps_cnt = 0;
+  uint64_t ps_ticks = 0;
+  uint32_t vs_cnt = 0;
+  uint64_t vs_ticks = 0;
+  uint32_t vp_cnt = 0;
+  uint32_t sc_cnt = 0;
+  uint32_t rt_cnt = 0;
+};
+thread_local SetterProfBatch t_set_prof{};
+
+inline void FlushSetterProf(SetterProfBatch& b) noexcept {
+  using namespace timeshift::telemetry;
+  if (b.tex_cnt) g_prof_set_tex_cnt.fetch_add(b.tex_cnt, std::memory_order_relaxed);
+  if (b.tex_ticks) g_prof_set_tex_ticks.fetch_add(b.tex_ticks, std::memory_order_relaxed);
+  if (b.vb_cnt) g_prof_set_vb_cnt.fetch_add(b.vb_cnt, std::memory_order_relaxed);
+  if (b.ib_cnt) g_prof_set_ib_cnt.fetch_add(b.ib_cnt, std::memory_order_relaxed);
+  if (b.vdecl_cnt) g_prof_set_vdecl_cnt.fetch_add(b.vdecl_cnt, std::memory_order_relaxed);
+  if (b.ps_cnt) g_prof_set_ps_cnt.fetch_add(b.ps_cnt, std::memory_order_relaxed);
+  if (b.ps_ticks) g_prof_set_ps_ticks.fetch_add(b.ps_ticks, std::memory_order_relaxed);
+  if (b.vs_cnt) g_prof_set_vs_cnt.fetch_add(b.vs_cnt, std::memory_order_relaxed);
+  if (b.vs_ticks) g_prof_set_vs_ticks.fetch_add(b.vs_ticks, std::memory_order_relaxed);
+  if (b.vp_cnt) g_prof_set_vp_cnt.fetch_add(b.vp_cnt, std::memory_order_relaxed);
+  if (b.sc_cnt) g_prof_set_sc_cnt.fetch_add(b.sc_cnt, std::memory_order_relaxed);
+  if (b.rt_cnt) g_prof_set_rt_cnt.fetch_add(b.rt_cnt, std::memory_order_relaxed);
+  b = SetterProfBatch{};
+}
+
+inline void BumpSetterBatch() noexcept {
+  if (++t_set_prof.batch >= 64u) {
+    FlushSetterProf(t_set_prof);
+  }
+}
+
+inline uint32_t LoadU32BE(const uint8_t* p) noexcept {
+  uint32_t v = 0;
+  std::memcpy(&v, p, sizeof(v));
+  return __builtin_bswap32(v);
+}
+
+inline void StoreU32BE(uint8_t* p, uint32_t v) noexcept {
+  const uint32_t be = __builtin_bswap32(v);
+  std::memcpy(p, &be, sizeof(be));
+}
+
+inline uint64_t LoadU64BE(const uint8_t* p) noexcept {
+  uint64_t v = 0;
+  std::memcpy(&v, p, sizeof(v));
+  return __builtin_bswap64(v);
+}
+
+inline void StoreU64BE(uint8_t* p, uint64_t v) noexcept {
+  const uint64_t be = __builtin_bswap64(v);
+  std::memcpy(p, &be, sizeof(be));
+}
+
+template <sa2::renut::ChunkBits Bits, uint32_t SetterProfBatch::* CntField,
+          uint64_t SetterProfBatch::* TicksField = nullptr>
 inline void ForwardAndMarkFixed(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
   const uint32_t device = ctx.r3.u32;
-  fn(ctx, base);
+  if constexpr (TicksField != nullptr) {
+    const uint64_t t0 = timeshift::telemetry::NowTicks();
+    fn(ctx, base);
+    (t_set_prof.*TicksField) += timeshift::telemetry::NowTicks() - t0;
+  } else {
+    fn(ctx, base);
+  }
   sa2::renut::MarkFixed<Bits.w[0], Bits.w[1]>(device);
+  ++(t_set_prof.*CntField);
+  BumpSetterBatch();
 }
 
 inline void ForwardAndMarkAll(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
@@ -434,13 +519,21 @@ inline void ForwardAndMarkAll(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
   if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
     sa2::renut::MarkAll();
   }
+  ++t_set_prof.rt_cnt;
+  BumpSetterBatch();
 }
 
 }  // namespace
 
-#define JC2_MARK_FIXED_HOOK(addr, bits) \
-  REX_EXTERN(__imp__##addr);            \
-  REX_EXTERN(addr) { ForwardAndMarkFixed<bits>(__imp__##addr, ctx, base); }
+#define JC2_MARK_FIXED_HOOK(addr, bits, cnt_field) \
+  REX_EXTERN(__imp__##addr);                       \
+  REX_EXTERN(addr) { ForwardAndMarkFixed<bits, &SetterProfBatch::cnt_field>(__imp__##addr, ctx, base); }
+
+#define JC2_MARK_FIXED_TIMED_HOOK(addr, bits, cnt_field, ticks_field) \
+  REX_EXTERN(__imp__##addr);                                          \
+  REX_EXTERN(addr) {                                                  \
+    ForwardAndMarkFixed<bits, &SetterProfBatch::cnt_field, &SetterProfBatch::ticks_field>(__imp__##addr, ctx, base); \
+  }
 
 #define JC2_MARK_ALL_HOOK(addr) \
   REX_EXTERN(__imp__##addr);    \
@@ -449,37 +542,84 @@ inline void ForwardAndMarkAll(PPCFunc* fn, PPCContext& ctx, uint8_t* base) {
 // SetVertexDeclaration (0x821C4E50): 5-insn leaf storing decl + m_Pending[2] bit 19.
 REX_EXTERN(sub_821C4E50) {
   const uint32_t device = ctx.r3.u32;
-  const uint32_t be_decl = __builtin_bswap32(ctx.r4.u32);
-  std::memcpy(base + device + 11992u, &be_decl, sizeof(be_decl));
-  uint64_t pending2_be = 0;
-  std::memcpy(&pending2_be, base + device + 16u, sizeof(pending2_be));
-  pending2_be |= __builtin_bswap64(0x80000ull);
-  std::memcpy(base + device + 16u, &pending2_be, sizeof(pending2_be));
+  StoreU32BE(base + device + 11992u, ctx.r4.u32);
+  StoreU64BE(base + device + 16u, LoadU64BE(base + device + 16u) | 0x80000ull);
   sa2::renut::MarkFixed<kJc2BitsVertexDecl.w[0], kJc2BitsVertexDecl.w[1]>(device);
+  ++t_set_prof.vdecl_cnt;
+  BumpSetterBatch();
 }
 
-JC2_MARK_FIXED_HOOK(sub_821BF328, kJc2BitsIndices)      // SetIndices
-JC2_MARK_FIXED_HOOK(sub_821C4A78, kJc2BitsPixelShader)  // SetPixelShader
-JC2_MARK_FIXED_HOOK(sub_821C4C80, kJc2BitsVertexShader) // SetVertexShader
-JC2_MARK_FIXED_HOOK(sub_821BF730, kJc2BitsViewport)     // SetViewport
-JC2_MARK_FIXED_HOOK(sub_821BFA38, kJc2BitsScissor)      // SetScissorRect
+// SetIndices (0x821BF328)
+REX_EXTERN(__imp__sub_821BF328);
+REX_EXTERN(sub_821BF328) {
+  const uint32_t device = ctx.r3.u32;
+  const uint32_t fence = LoadU32BE(base + device + 10908u);
+  if (fence != 0u) {
+    const uint32_t old = LoadU32BE(base + device + 12612u);
+    if (old != 0u) {
+      StoreU32BE(base + old + 8u, fence);
+    }
+    StoreU32BE(base + device + 12612u, ctx.r4.u32);
+  } else {
+    __imp__sub_821BF328(ctx, base);
+  }
+  sa2::renut::MarkFixed<kJc2BitsIndices.w[0], kJc2BitsIndices.w[1]>(device);
+  ++t_set_prof.ib_cnt;
+  BumpSetterBatch();
+}
+
+JC2_MARK_FIXED_TIMED_HOOK(sub_821C4A78, kJc2BitsPixelShader, ps_cnt, ps_ticks)   // SetPixelShader
+JC2_MARK_FIXED_TIMED_HOOK(sub_821C4C80, kJc2BitsVertexShader, vs_cnt, vs_ticks)  // SetVertexShader
+JC2_MARK_FIXED_HOOK(sub_821BF730, kJc2BitsViewport, vp_cnt)                      // SetViewport
+JC2_MARK_FIXED_HOOK(sub_821BFA38, kJc2BitsScissor, sc_cnt)                       // SetScissorRect
 
 JC2_MARK_ALL_HOOK(sub_821C00F0)  // SetRenderTargets
 JC2_MARK_ALL_HOOK(sub_821BFE18)  // SetDepthStencilSurface
 JC2_MARK_ALL_HOOK(sub_821BDB10)  // SetRenderTarget helper
 JC2_MARK_ALL_HOOK(sub_821BD570)  // SetDepthStencil helper
 
-// SetStreamSource(device, stream, vb, offset, stride)
+// SetStreamSource(device, stream, vb, offset, stride, dirty_mask)
 REX_EXTERN(__imp__sub_821BF208);
 REX_EXTERN(sub_821BF208) {
   const uint32_t device = ctx.r3.u32;
   const uint32_t stream = ctx.r4.u32;
-  __imp__sub_821BF208(ctx, base);
-  if (stream < kJc2StreamMarks.size()) {
+  const uint32_t vb = ctx.r5.u32;
+  const uint32_t offset = ctx.r6.u32;
+  const uint32_t stride = ctx.r7.u32;
+  const uint64_t dirty_mask = ctx.r8.u64;
+  const uint32_t fence = LoadU32BE(base + device + 10908u);
+  if (fence != 0u && stream < 16u) {
+    if (vb != 0u) {
+      const uint32_t addr = LoadU32BE(base + vb + 24u) + offset;
+      const uint32_t size = LoadU32BE(base + vb + 28u) - offset;
+      const uint32_t phys_bit = ((((addr >> 20) & 0xFFFu) + 512u) & 0x1000u);
+      const uint32_t fetch0 = (addr & 0x1FFFFFFFu) + phys_bit;
+      const uint32_t fetch_off = 0x6F0u + (17u - stream) * 8u;
+      StoreU32BE(base + device + fetch_off, fetch0);
+      StoreU32BE(base + device + fetch_off + 4u, size);
+      StoreU64BE(base + device + 24u, LoadU64BE(base + device + 24u) | dirty_mask);
+    }
+    const uint32_t old = LoadU32BE(base + device + 12636u + stream * 4u);
+    if (old != 0u) {
+      StoreU32BE(base + old + 8u, fence);
+    }
+    StoreU32BE(base + device + 12636u + stream * 4u, vb);
+    const uint32_t stride_words = (stride >> 2) & 0x3FFFFFFFu;
+    base[device + 12704u + stream] = static_cast<uint8_t>(stride_words & 0xFFu);
+    if (stride_words != 0u && stride_words != base[device + 12008u + stream]) {
+      StoreU64BE(base + device + 16u, LoadU64BE(base + device + 16u) | 0x80000ull);
+    }
     sa2::renut::Mark(device, kJc2StreamMarks[stream]);
-  } else if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
-    sa2::renut::MarkAll();
+  } else {
+    __imp__sub_821BF208(ctx, base);
+    if (stream < kJc2StreamMarks.size()) {
+      sa2::renut::Mark(device, kJc2StreamMarks[stream]);
+    } else if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
+      sa2::renut::MarkAll();
+    }
   }
+  ++t_set_prof.vb_cnt;
+  BumpSetterBatch();
 }
 
 // SetTexture(device, sampler, tex)
@@ -487,10 +627,14 @@ REX_EXTERN(__imp__sub_821C2838);
 REX_EXTERN(sub_821C2838) {
   const uint32_t device = ctx.r3.u32;
   const uint32_t sampler = ctx.r4.u32;
+  const uint64_t t0 = timeshift::telemetry::NowTicks();
   __imp__sub_821C2838(ctx, base);
+  t_set_prof.tex_ticks += timeshift::telemetry::NowTicks() - t0;
   if (sampler < kJc2TexMarks.size()) {
     sa2::renut::Mark(device, kJc2TexMarks[sampler]);
   } else if (device == sa2::renut::MarkedDevice() || device == sa2::renut::t_cb_marks.device) {
     sa2::renut::MarkAll();
   }
+  ++t_set_prof.tex_cnt;
+  BumpSetterBatch();
 }

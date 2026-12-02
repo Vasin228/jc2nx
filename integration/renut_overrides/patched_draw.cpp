@@ -4676,6 +4676,16 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   static const bool targets_reuse_on = REXCVAR_GET(sa2_renut_chain_reuse);
   static const bool targets_verify = targets_reuse_on && REXCVAR_GET(sa2_renut_chain_reuse_verify);
   const ChainHint &chain = g_chain_hint;
+  struct DrawSubProf {
+    uint32_t cnt = 0;
+    uint64_t tgt_ticks = 0, tgt_hits = 0;
+    uint64_t tex_ticks = 0, tex_hits = 0;
+    uint64_t geo_ticks = 0, const_ticks = 0;
+    uint64_t pipe_ticks = 0, pipe_hits = 0;
+    uint64_t cmd_ticks = 0;
+  };
+  static DrawSubProf s_draw_sub{};
+  const uint64_t d_tgt_t0 = timeshift::telemetry::NowTicks();
   Targets targets;
   bool targets_reused = false;
   if (targets_reuse_on && chain.seq && chain.seq == g_targets_reuse.seq + 1 &&
@@ -4714,7 +4724,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
 #endif
-  if (targets.color_count > 0) {
+  if (targets.color_count > 0 && (!targets_reused || DiagCountsOn())) {
     if (const u32 rt0_va = device.U32(d3d::kDeviceOffsetRenderTargets)) {
       if (const auto *rt0_desc = GuestPtr<const d3d::SurfaceDesc>(rt0_va + sizeof(d3d::Resource))) {
         const u32 fmt_code = (u32(rt0_desc->ColorInfo) >> 16) & 0xFu;
@@ -4834,6 +4844,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #if defined(TIMESHIFT_RECOMP)
   timeshift::telemetry::ScopedTick ren_tex(timeshift::telemetry::g_ren_ticks_tex);
 #endif
+  const uint64_t d_tex_t0 = timeshift::telemetry::NowTicks();
+  s_draw_sub.tgt_ticks += d_tex_t0 - d_tgt_t0;
+  if (targets_reused) ++s_draw_sub.tgt_hits;
   const u32 texture_mask =
       (vs->entry ? vs->entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
   bool depth_read_only = false;
@@ -4954,7 +4967,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #if defined(TIMESHIFT_RECOMP)
   ren_tex.Stop();
 #endif
-  if (texture_mask) {
+  if (texture_mask && DiagCountsOn()) {
     bool has_gamma_tex = false;
     for (u32 bits = texture_mask; bits; bits &= bits - 1) {
       const TextureFetch tf = DeviceTextureFetch(device.dev(), u32(std::countr_zero(bits)));
@@ -5060,6 +5073,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #if defined(TIMESHIFT_RECOMP)
   timeshift::telemetry::ScopedTick ren_geo(timeshift::telemetry::g_ren_ticks_geo);
 #endif
+  const uint64_t d_geo_t0 = timeshift::telemetry::NowTicks();
+  s_draw_sub.tex_ticks += d_geo_t0 - d_tex_t0;
+  if (textures_reused) ++s_draw_sub.tex_hits;
   Geometry geometry;
   if (call.tessellation ? !PrepareTessellation(device, call, geometry, sc.tessellation)
                         : !PrepareGeometry(device, call, geometry)) {
@@ -5140,6 +5156,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   ren_geo.Stop();
   timeshift::telemetry::ScopedTick ren_const(timeshift::telemetry::g_ren_ticks_const);
 #endif
+  const uint64_t d_const_t0 = timeshift::telemetry::NowTicks();
+  s_draw_sub.geo_ticks += d_const_t0 - d_geo_t0;
   static constexpr u32 kAllRegisters[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
   static constexpr u32 kNoRegisters[8] = {};
   const u32 *vs_used = vs->entry ? vs->entry->floatConstants : kAllRegisters;
@@ -5228,6 +5246,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   ren_const.Stop();
   timeshift::telemetry::ScopedTick ren_pipe(timeshift::telemetry::g_ren_ticks_pipe);
 #endif
+  const uint64_t d_pipe_t0 = timeshift::telemetry::NowTicks();
+  s_draw_sub.const_ticks += d_pipe_t0 - d_const_t0;
 
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): a chain draw takes the previous draw's key when nothing MakeKey reads
   // changed: the device's bool constants and render state packets (bytes 10112-10599: VertexShaderB / PixelShaderB,
@@ -5331,9 +5351,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // finishing a specialised pipeline between this draw's lookup (which returned the generic one) and a later read
   // would put its bump into the stored epoch, and the next draw would reuse the generic pipeline.
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
+  bool pipe_hit = false;
   if (reused && preuse.pipeline && preuse.seq + 1 == hint.seq && preuse.lookups == PipelineLookupsLocked() &&
       preuse.epoch == prebuild_epoch) {
     pipeline = preuse.pipeline;
+    pipe_hit = true;
     if (reuse_verify) {
       plume::RenderPipeline *made = GetPipelineLocked(key, {host_vs, host_ps, &declaration->layout});
       if (made != pipeline) {
@@ -5412,6 +5434,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   ren_pipe.Stop();
   timeshift::telemetry::ScopedTick ren_const_bind(timeshift::telemetry::g_ren_ticks_const);
 #endif
+  const uint64_t d_cbind_t0 = timeshift::telemetry::NowTicks();
+  s_draw_sub.pipe_ticks += d_cbind_t0 - d_pipe_t0;
+  if (pipe_hit) ++s_draw_sub.pipe_hits;
   if (UsesVulkanBindings()) {  // banjo-nx: and deko3d
     // banjo-nx (banjo_renut_push_point_only): with the constants in uniform buffers only point_sprite_gs reads the
     // push constant, so the other draws do not push it (NVK: a root-table upload a draw less).
@@ -5456,6 +5481,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   ren_const_bind.Stop();
   timeshift::telemetry::ScopedTick ren_geo_bind(timeshift::telemetry::g_ren_ticks_geo);
 #endif
+  const uint64_t d_gbind_t0 = timeshift::telemetry::NowTicks();
+  s_draw_sub.const_ticks += d_gbind_t0 - d_cbind_t0;
   if (!BindStreams(device, call, *vs, shader_strides, declaration->layout,
                    declaration->layout_hash, geometry, gpu_streams)) {
     ++g_draw_drop_stats.no_streams;
@@ -5464,6 +5491,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #if defined(TIMESHIFT_RECOMP)
   ren_geo_bind.Stop();
 #endif
+  const uint64_t d_gbind_t1 = timeshift::telemetry::NowTicks();
+  s_draw_sub.geo_ticks += d_gbind_t1 - d_gbind_t0;
   if (gpu_profile::Timed()) {
     // banjo-nx (package 28b): the GPU profile's draws a frame, and with banjo_renut_diag_gpu_shaders its label.
     // banjo-nx (2026-10-19, render-thread proposal 7): only in the frames the profile times.
@@ -5501,6 +5530,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #if defined(TIMESHIFT_RECOMP)
   timeshift::telemetry::ScopedTick ren_draw(timeshift::telemetry::g_ren_ticks_pipe);
 #endif
+  const uint64_t d_cmd_t0 = timeshift::telemetry::NowTicks();
   if (geometry.indexed) {
     SetIndexBuffer(cmd, geometry.index_view);
     // banjo-nx: instanced for a tessellation grid (banjo_gpu_tess_grid); 1 for every other indexed draw.
@@ -5515,6 +5545,21 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #if defined(TIMESHIFT_RECOMP)
   ren_draw.Stop();
 #endif
+  s_draw_sub.cmd_ticks += timeshift::telemetry::NowTicks() - d_cmd_t0;
+  if (++s_draw_sub.cnt >= 64u) {
+    using namespace timeshift::telemetry;
+    g_prof_draw_cnt.fetch_add(s_draw_sub.cnt, std::memory_order_relaxed);
+    g_prof_draw_tgt_ticks.fetch_add(s_draw_sub.tgt_ticks, std::memory_order_relaxed);
+    g_prof_draw_tgt_hits.fetch_add(s_draw_sub.tgt_hits, std::memory_order_relaxed);
+    g_prof_draw_tex_ticks.fetch_add(s_draw_sub.tex_ticks, std::memory_order_relaxed);
+    g_prof_draw_tex_hits.fetch_add(s_draw_sub.tex_hits, std::memory_order_relaxed);
+    g_prof_draw_geo_ticks.fetch_add(s_draw_sub.geo_ticks, std::memory_order_relaxed);
+    g_prof_draw_const_ticks.fetch_add(s_draw_sub.const_ticks, std::memory_order_relaxed);
+    g_prof_draw_pipe_ticks.fetch_add(s_draw_sub.pipe_ticks, std::memory_order_relaxed);
+    g_prof_draw_pipe_hits.fetch_add(s_draw_sub.pipe_hits, std::memory_order_relaxed);
+    g_prof_draw_cmd_ticks.fetch_add(s_draw_sub.cmd_ticks, std::memory_order_relaxed);
+    s_draw_sub = DrawSubProf{};
+  }
   ++g_draw_drop_stats.executed;
   return true;
 }

@@ -16,6 +16,16 @@ namespace timeshift::telemetry {
 std::atomic<uint32_t> g_telemetry_frame_draws{0};
 }
 
+namespace {
+inline void CountFrameDraw() noexcept {
+  static thread_local uint32_t t_draws_batch = 0;
+  if (++t_draws_batch >= 64u) {
+    timeshift::telemetry::g_telemetry_frame_draws.fetch_add(t_draws_batch, std::memory_order_relaxed);
+    t_draws_batch = 0;
+  }
+}
+}  // namespace
+
 namespace timeshift::renderer {
 using namespace renut::gpu;
 
@@ -51,7 +61,7 @@ uint64_t ConsumeImmediatePending(uint32_t device) {
 }
 
 void DrawIndexed(uint32_t device, uint32_t primitive, int32_t base, uint32_t start, uint32_t count) {
-  timeshift::telemetry::g_telemetry_frame_draws.fetch_add(1, std::memory_order_relaxed);
+  CountFrameDraw();
   DrawCall call{};
   call.primitive = primitive;
   call.indexed = true;
@@ -75,7 +85,7 @@ void DrawIndexed(uint32_t device, uint32_t primitive, int32_t base, uint32_t sta
 }
 
 void DrawVerticesUP(uint32_t device, uint32_t primitive, uint32_t count, uint32_t data, uint32_t stride) {
-  timeshift::telemetry::g_telemetry_frame_draws.fetch_add(1, std::memory_order_relaxed);
+  CountFrameDraw();
   DrawCall call{};
   call.primitive = primitive;
   call.count = count;
@@ -89,7 +99,7 @@ void DrawVerticesUP(uint32_t device, uint32_t primitive, uint32_t count, uint32_
 
 void DrawIndexedUP(uint32_t device, uint32_t primitive, uint32_t minimum, uint32_t vertices, uint32_t count,
                    uint32_t indices, uint32_t format, uint32_t data, uint32_t stride) {
-  timeshift::telemetry::g_telemetry_frame_draws.fetch_add(1, std::memory_order_relaxed);
+  CountFrameDraw();
   const uint64_t total = uint64_t(minimum) + vertices;
   if (total > std::numeric_limits<uint32_t>::max()) throw std::overflow_error("JC2 UP vertex range");
   DrawCall call{};
@@ -108,7 +118,7 @@ void DrawIndexedUP(uint32_t device, uint32_t primitive, uint32_t minimum, uint32
 }
 
 void BeginVerticesCompleted(uint32_t device, uint32_t primitive, uint32_t count, uint32_t stride, uint32_t data) {
-  timeshift::telemetry::g_telemetry_frame_draws.fetch_add(1, std::memory_order_relaxed);
+  CountFrameDraw();
   DrawCall call{};
   call.primitive = primitive;
   call.count = count;
@@ -122,7 +132,7 @@ void BeginVerticesCompleted(uint32_t device, uint32_t primitive, uint32_t count,
 
 void BeginIndexedCompleted(uint32_t device, uint32_t primitive, int32_t base, uint32_t vertices, uint32_t count,
                            uint32_t format, uint32_t stride, uint32_t data, uint32_t indices) {
-  timeshift::telemetry::g_telemetry_frame_draws.fetch_add(1, std::memory_order_relaxed);
+  CountFrameDraw();
   DrawCall call{};
   call.primitive = primitive;
   call.indexed = true;
@@ -207,7 +217,7 @@ void ResolveFrame(uint32_t device, uint32_t flags, uint32_t rectangle, uint32_t 
 }
 
 void DrawPrimitive(uint32_t device, uint32_t primitive, uint32_t start, uint32_t count) {
-  timeshift::telemetry::g_telemetry_frame_draws.fetch_add(1, std::memory_order_relaxed);
+  CountFrameDraw();
   DrawCall call{};
   call.primitive = primitive;
   call.indexed = false;

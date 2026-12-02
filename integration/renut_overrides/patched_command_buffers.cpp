@@ -25,6 +25,7 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/sa2_line_compare.h"
 #include "renut_engine/gpu/sa2_setter_marks.h"
+#include "perf_breakdown.h"
 #include <rex/cvar.h>
 
 REXCVAR_DECLARE(bool, sa2_renut_setter_marks);
@@ -274,6 +275,34 @@ struct RecordCache {
 };
 thread_local RecordCache t_record_cache;
 
+struct CbProfBatch {
+  uint32_t batch = 0;
+  uint32_t ops = 0;
+  uint32_t firsts = 0;
+  uint32_t cache_misses = 0;
+  uint64_t mtx_ticks = 0;
+  uint64_t chk_ticks = 0;
+  uint64_t cpy_ticks = 0;
+  uint64_t plain_chunks = 0;
+  uint64_t const_groups = 0;
+  uint64_t arena_bytes = 0;
+};
+thread_local CbProfBatch t_cb_prof{};
+
+void FlushCbProf(CbProfBatch &b) {
+  using namespace timeshift::telemetry;
+  if (b.ops) g_prof_cb_newop_cnt.fetch_add(b.ops, std::memory_order_relaxed);
+  if (b.firsts) g_prof_cb_first_cnt.fetch_add(b.firsts, std::memory_order_relaxed);
+  if (b.cache_misses) g_prof_cb_cache_miss_cnt.fetch_add(b.cache_misses, std::memory_order_relaxed);
+  if (b.mtx_ticks) g_prof_cb_mtx_ticks.fetch_add(b.mtx_ticks, std::memory_order_relaxed);
+  if (b.chk_ticks) g_prof_cb_chk_ticks.fetch_add(b.chk_ticks, std::memory_order_relaxed);
+  if (b.cpy_ticks) g_prof_cb_cpy_ticks.fetch_add(b.cpy_ticks, std::memory_order_relaxed);
+  if (b.plain_chunks) g_prof_cb_plain_chunks_sum.fetch_add(b.plain_chunks, std::memory_order_relaxed);
+  if (b.const_groups) g_prof_cb_const_groups_sum.fetch_add(b.const_groups, std::memory_order_relaxed);
+  if (b.arena_bytes) g_prof_cb_arena_bytes_sum.fetch_add(b.arena_bytes, std::memory_order_relaxed);
+  b = CbProfBatch{};
+}
+
 void SyncPendingCount() { g_pending_count.store(g_pending_vertices.size(), std::memory_order_release); }
 
 u32 RecordingBuffer(u32 device_va) {
@@ -318,7 +347,8 @@ uint64_t ChangedChunks(const u8 *device, u8 *shadow, uint64_t mask = kReadPlainC
 }
 
 static_assert(kFetchBegin == 18u * 64u && kFetchChunks == 12u &&
-              kTailBegin == sa2::renut::kMarkTailBegin && kPlainChunks == 56u);
+              kTailBegin == sa2::renut::kMarkTailBegin && kPlainChunks == 56u &&
+              kTailBegin == kChainTailBegin);
 std::atomic<bool> g_cb_marks_disabled{false};
 
 // An op's state (Op::state) from the device.
@@ -395,17 +425,19 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
     found = cache.buffer;
     found_set = cache.set;
   } else {
+    ++t_cb_prof.cache_misses;
+    const uint64_t mt0 = timeshift::telemetry::NowTicks();
     std::lock_guard lock(g_record_mutex);
     FlushDevicePending(device_va);
     auto &slot = g_buffers[command_buffer];
     if (!slot) {
       slot = NewBuffer();
-      g_record_generation.fetch_add(1, std::memory_order_acq_rel);
     }
     found = slot.get();
     found_set = &g_recording_devices[device_va];
     if (memo)
-      cache = {device_va, command_buffer, g_record_generation.load(std::memory_order_relaxed), found, found_set};
+      cache = {device_va, command_buffer, g_record_generation.load(std::memory_order_acquire), found, found_set};
+    t_cb_prof.mtx_ticks += timeshift::telemetry::NowTicks() - mt0;
   }
   HostCommandBuffer &buffer = *found;
   DeviceRecording &set = *found_set;
@@ -427,35 +459,58 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   // The first op of a buffer follows ops of other buffers: nothing known.
   const bool first = buffer.ops.size() == 1;
   const auto *bytes = reinterpret_cast<const u8 *>(device);
-  bool marks_active = false;
-  sa2::renut::ChunkBits m = sa2::renut::TakeCbMarks(device_va, marks_active);
-  static const bool use_marks = REXCVAR_GET(sa2_renut_setter_marks);
-  static const bool check_marks = REXCVAR_GET(sa2_renut_setter_marks_check);
+  const uint64_t chk_t0 = timeshift::telemetry::NowTicks();
   uint64_t changed = 0;
-  if (!first && marks_active && use_marks && !g_cb_marks_disabled.load(std::memory_order_relaxed)) {
-    m = m | sa2::renut::TagChunks(p2, p3, p4) | sa2::renut::MarkBits(11992u, 4u) |
-        sa2::renut::MarkBits(12096u, 64u);
-    const uint64_t check_mask = ((m.w[0] >> 18) | (m.w[1] << 46)) & kReadPlainChunks;
-    changed = ChangedChunks(bytes, set.shadow, check_mask);
-    if (check_marks) {
-      static thread_local uint32_t t_check_seq = 0;
-      if ((++t_check_seq & 31u) == 0u) {
-        const uint64_t missed = ChangedChunks(bytes, set.shadow, kReadPlainChunks & ~check_mask);
-        if (missed != 0) {
-          RGPU_ERROR("[cmdbuf_marks] MISS dev=0x{:08X} missed=0x{:016X} check=0x{:016X}",
-                     device_va, missed, check_mask);
-          g_cb_marks_disabled.store(true, std::memory_order_relaxed);
-          changed |= missed;
+  if (first) {
+    ++t_cb_prof.firsts;
+    std::memcpy(set.shadow + kFetchBegin, bytes + kFetchBegin, kFetchBytes);
+    static_assert(kPrivateUnreadBegin >= kTailBegin && kPrivateUnreadEnd <= d3d::kDeviceSnapshotSize);
+    std::memcpy(set.shadow + kTailBegin, bytes + kTailBegin, kPrivateUnreadBegin - kTailBegin);
+    std::memcpy(set.shadow + kPrivateUnreadEnd, bytes + kPrivateUnreadEnd,
+                d3d::kDeviceSnapshotSize - kPrivateUnreadEnd);
+  } else {
+    bool marks_active = false;
+    sa2::renut::ChunkBits m = sa2::renut::TakeCbMarks(device_va, marks_active);
+    static const bool use_marks = REXCVAR_GET(sa2_renut_setter_marks);
+    static const bool check_marks = REXCVAR_GET(sa2_renut_setter_marks_check);
+    if (marks_active && use_marks && !g_cb_marks_disabled.load(std::memory_order_relaxed)) {
+      m = m | sa2::renut::TagChunks(p2, p3, p4) | sa2::renut::MarkBits(11992u, 4u) |
+          sa2::renut::MarkBits(12096u, 64u);
+      const uint64_t check_mask = ((m.w[0] >> 18) | (m.w[1] << 46)) & kReadPlainChunks;
+      changed = ChangedChunks(bytes, set.shadow, check_mask);
+      if (check_marks) {
+        static thread_local uint32_t t_check_seq = 0;
+        if ((++t_check_seq & 31u) == 0u) {
+          const uint64_t missed = ChangedChunks(bytes, set.shadow, kReadPlainChunks & ~check_mask);
+          if (missed != 0) {
+            RGPU_ERROR("[cmdbuf_marks] MISS dev=0x{:08X} missed=0x{:016X} check=0x{:016X}",
+                       device_va, missed, check_mask);
+            g_cb_marks_disabled.store(true, std::memory_order_relaxed);
+            changed |= missed;
+          }
         }
       }
+    } else {
+      changed = ChangedChunks(bytes, set.shadow);
     }
-  } else {
-    changed = ChangedChunks(bytes, set.shadow);
   }
+  const uint64_t chk_t1 = timeshift::telemetry::NowTicks();
   op.plain_dirty = first ? kReadPlainChunks : changed;
-  op.vs_dirty = first ? ~uint64_t(0) : vs_dirty;
-  op.ps_dirty = first ? ~uint64_t(0) : ps_dirty;
+  op.vs_dirty = first ? set.vs : vs_dirty;
+  op.ps_dirty = first ? set.ps : ps_dirty;
+  const size_t arena_before = buffer.arena.size();
   op.state = CopyState(buffer, bytes, op.plain_dirty, op.vs_dirty, op.ps_dirty);
+  const uint64_t cpy_t1 = timeshift::telemetry::NowTicks();
+  t_cb_prof.chk_ticks += chk_t1 - chk_t0;
+  t_cb_prof.cpy_ticks += cpy_t1 - chk_t1;
+  ++t_cb_prof.ops;
+  t_cb_prof.plain_chunks += static_cast<uint64_t>(std::popcount(op.plain_dirty));
+  t_cb_prof.const_groups +=
+      static_cast<uint64_t>(std::popcount(op.vs_dirty) + std::popcount(op.ps_dirty));
+  t_cb_prof.arena_bytes += static_cast<uint64_t>(buffer.arena.size() - arena_before);
+  if (++t_cb_prof.batch >= 64u) {
+    FlushCbProf(t_cb_prof);
+  }
   *out_buffer = &buffer;
   return &op;
 }
@@ -508,6 +563,12 @@ u32 Predication(const u8 *state) {
   return mask ? mask : ~0u;
 }
 
+inline void MarkChainRange(uint64_t changed[2], u32 first, u32 last) {
+  for (u32 c = ChainChunkOf(first); c <= ChainChunkOf(last); ++c) {
+    changed[c / 64] |= uint64_t(1) << (c % 64);
+  }
+}
+
 // The device each Replay depth rebuilds its ops' states in (ApplyState); only
 // the render thread replays. The bytes before the fetch constants stay zero.
 alignas(64) u8 g_replay_state[kMaxRunDepth][d3d::kDeviceSnapshotSize];
@@ -552,7 +613,14 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     }
     return v != 0;
   };
+  uint64_t rt_apply_ticks = 0, rt_draw_ticks = 0, rt_clr_res_ticks = 0;
+  static uint64_t s_replay_chain_seq = (1ull << 60);
+  bool chain_valid = false;
+  bool prev_restored_targets = false;
+  bool prev_restored_window = false;
+  bool prev_restored_vport = false;
   for (const Op &op : buffer.ops) {
+    const uint64_t op_t0 = timeshift::telemetry::NowTicks();
     ApplyState(state, buffer.arena.data() + op.state, op.plain_dirty, op.vs_dirty, op.ps_dirty);
     vs_dirty |= op.vs_dirty;
     ps_dirty |= op.ps_dirty;
@@ -603,8 +671,28 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       }
     }
 
+    const uint64_t op_t1 = timeshift::telemetry::NowTicks();
+    rt_apply_ticks += op_t1 - op_t0;
+
     switch (op.kind) {
     case OpKind::Draw: {
+      g_chain_hint.seq = ++s_replay_chain_seq;
+      if (!chain_valid) {
+        g_chain_hint.changed[0] = ~uint64_t(0);
+        g_chain_hint.changed[1] = ~uint64_t(0);
+      } else {
+        g_chain_hint.changed[0] = op.plain_dirty << 18;
+        g_chain_hint.changed[1] = op.plain_dirty >> 46;
+        if (restored_targets != prev_restored_targets) {
+          MarkChainRange(g_chain_hint.changed, kTargetsOffset, kTargetsOffset + kTargetsBytes - 1);
+        }
+        if (restored_window != prev_restored_window) {
+          MarkChainRange(g_chain_hint.changed, kWindowOffset, kWindowOffset + kWindowBytes - 1);
+        }
+        if (restored_vport != prev_restored_vport) {
+          MarkChainRange(g_chain_hint.changed, kVportOffset, kVportOffset + kVportBytes - 1);
+        }
+      }
       DrawCall call = op.call;
       if (op.up_vertices != kNone)
         call.up_vertices = buffer.arena.data() + op.up_vertices;
@@ -613,19 +701,32 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       // The draw reads its inherited constants from the running device.
       const ReplayConstants constants{running, op.vs_set, op.ps_set, &vs_dirty, &ps_dirty, replay};
       DrawStateLocked(state, call, &constants);
+      chain_valid = true;
+      prev_restored_targets = restored_targets;
+      prev_restored_window = restored_window;
+      prev_restored_vport = restored_vport;
+      rt_draw_ticks += timeshift::telemetry::NowTicks() - op_t1;
       break;
     }
     case OpKind::Clear:
+      g_chain_hint = {};
+      chain_valid = false;
       ClearStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.color, op.depth,
                        op.stencil);
+      rt_clr_res_ticks += timeshift::telemetry::NowTicks() - op_t1;
       break;
     case OpKind::Resolve:
+      g_chain_hint = {};
+      chain_valid = false;
       ResolveStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.dest_texture,
                          op.has_dest_format ? &op.dest_format : nullptr, op.dest_x, op.dest_y,
                          op.dest_level, op.dest_slice, op.has_color ? op.color : nullptr,
                          op.depth, op.stencil);
+      rt_clr_res_ticks += timeshift::telemetry::NowTicks() - op_t1;
       break;
     case OpKind::Run:
+      g_chain_hint = {};
+      chain_valid = false;
       // The nested buffer runs on this op's state: complete its constants.
       // Idempotent: the inherited groups are rewritten on every run.
       MergeInherited(state, running, op.vs_set, kVertexShaderF);
@@ -634,12 +735,25 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
       break;
     }
 
+    const uint64_t op_t2 = timeshift::telemetry::NowTicks();
     if (restored_targets)
       std::memset(state + kTargetsOffset, 0, kTargetsBytes);
     if (restored_window)
       std::memcpy(state + kWindowOffset, saved_window, kWindowBytes);
     if (restored_vport)
       std::memcpy(state + kVportOffset, saved_vport, kVportBytes);
+    rt_apply_ticks += timeshift::telemetry::NowTicks() - op_t2;
+  }
+  g_chain_hint = {};
+  {
+    using namespace timeshift::telemetry;
+    if (depth == 0) {
+      g_prof_rt_replays.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_prof_rt_ops.fetch_add(buffer.ops.size(), std::memory_order_relaxed);
+    g_prof_rt_apply_ticks.fetch_add(rt_apply_ticks, std::memory_order_relaxed);
+    g_prof_rt_draw_ticks.fetch_add(rt_draw_ticks, std::memory_order_relaxed);
+    g_prof_rt_clr_res_ticks.fetch_add(rt_clr_res_ticks, std::memory_order_relaxed);
   }
   SetReplayPredicationLocked(previous_predication);
 }
@@ -687,6 +801,7 @@ u32 RecordedOpCount(u32 device_va) {
 
 void BeginRecording(u32 device_va, u32 command_buffer_va) {
   sa2::renut::BeginCbMarks(device_va);
+  const uint64_t mt0 = timeshift::telemetry::NowTicks();
   std::lock_guard lock(g_record_mutex);
   FlushPending([command_buffer_va](const PendingVertices &p) {
     return p.command_buffer == command_buffer_va;
@@ -695,7 +810,6 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   auto &slot = g_buffers[command_buffer_va];
   if (!slot || slot.use_count() > 1) {
     slot = NewBuffer();
-    g_record_generation.fetch_add(1, std::memory_order_acq_rel);  // banjo-nx: NewOp's per-thread lookups
   } else {
     slot->ops.clear();
     slot->arena.clear();
@@ -710,7 +824,15 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
     set.ps = u64(device->m_Pending[1]);
   }
   t_record_cache = {device_va, command_buffer_va,
-                    g_record_generation.load(std::memory_order_relaxed), slot.get(), &set};
+                    g_record_generation.load(std::memory_order_acquire), slot.get(), &set};
+  t_cb_prof.mtx_ticks += timeshift::telemetry::NowTicks() - mt0;
+}
+
+void EndRecording(u32 device_va) {
+  if (t_record_cache.device_va == device_va) {
+    t_record_cache.command_buffer = 0;
+    t_record_cache.buffer = nullptr;
+  }
 }
 
 void RecordDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
@@ -851,8 +973,10 @@ void QueueRunCommandBuffer(u32 device_va, u32 command_buffer_va) {
   auto run = AcquireRunCapture();
   std::memcpy(run->running.data(), device, d3d::kDeviceSnapshotSize);
   {
+    const uint64_t mt0 = timeshift::telemetry::NowTicks();
     std::lock_guard lock(g_record_mutex);
     CaptureBuffers(command_buffer_va, 0, run->buffers);
+    t_cb_prof.mtx_ticks += timeshift::telemetry::NowTicks() - mt0;
   }
   render_thread::Queue([run, command_buffer_va] {
     const u8 *running = run->running.data();
