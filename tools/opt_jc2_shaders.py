@@ -46,6 +46,31 @@ def dksh_stats(path: Path) -> tuple[int, int, int, int]:
     return len(data), code_sz, ngprs, scratch
 
 
+VS_FMA_RE = re.compile(
+    r"(\((?:[^()]+)\*\s*g_UboVertex\.v\[(\d+)u\][.\w]*\))\s*\+\s*"
+    r"(\((?:[^()]+)\*\s*g_UboVertex\.v\[(\d+)u\][.\w]*\)(?:\.[xyzw]{1,4})?)"
+)
+
+
+def fix_vs_fma_invariance(text: str) -> tuple[str, int]:
+    """Swap ((A * M[k]) + (B * M[k+1])) -> ((B * M[k+1]) + (A * M[k])) on vec4 lines
+    so Mesa st_glsl_to_tgsi emits MUL(B, c[k+1]) + MAD(A, c[k]) matching Xenos FMA order.
+    """
+    replaced = 0
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith('vec4 '):
+            def _swap(m: re.Match[str]) -> str:
+                nonlocal replaced
+                if int(m.group(4)) == int(m.group(2)) + 1:
+                    replaced += 1
+                    return f'{m.group(3)} + {m.group(1)}'
+                return m.group(0)
+            line = VS_FMA_RE.sub(_swap, line)
+        out_lines.append(line)
+    return ''.join(out_lines), replaced
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -242,12 +267,47 @@ def compile_one_uam(glsl_path: Path) -> tuple[str, dict, bool]:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--only-7e', action='store_true', help='Rebuild only vs_7E0105608F89A307 and repack BDKG/BDKC')
+    parser.add_argument('--fix-fma-only', action='store_true', help='Apply VS FMA invariance fix, recompile modified VS, and repack BDKG/BDKC')
     args = parser.parse_args()
 
     for req in (GLSL_OPT_PY, UAM_HOST):
         if not req.exists():
             print(f'ERROR: missing required tool: {req}', file=sys.stderr)
             sys.exit(1)
+
+    if args.fix_fma_only:
+        vs_files = sorted(GLSL_DIR.glob('vs_*.glsl'))
+        modified: list[Path] = []
+        total_repls = 0
+        for p in vs_files:
+            orig = p.read_text(encoding='utf-8')
+            fixed, n = fix_vs_fma_invariance(orig)
+            if n > 0:
+                p.write_text(fixed, encoding='utf-8', newline='\n')
+                modified.append(p)
+                total_repls += n
+        print(f'fix_vs_fma_invariance: {total_repls} replacements across {len(modified)} VS shaders', flush=True)
+        if not modified:
+            raise AssertionError('Expected VS FMA invariance matches, found 0')
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        DKSH_DIR.mkdir(parents=True, exist_ok=True)
+        rows_by_shader: dict[str, dict] = {}
+        for p in modified:
+            stem, row, fb = compile_one_uam(p)
+            if fb or not row['success']:
+                raise AssertionError(f'{stem} failed or fell back: fb={fb} row={row}')
+            st = dksh_stats(DKSH_DIR / f'{stem}.dksh')
+            if st[3] != 0:
+                raise AssertionError(f'{stem} scratch spill after FMA fix: {st[3]}')
+            rows_by_shader[row['shader']] = row
+        rep_path = DEKO_DIR / 'report.json'
+        if rep_path.exists():
+            rep = json.loads(rep_path.read_text(encoding='utf-8'))
+            rep['rows'] = [rows_by_shader.get(r.get('shader', ''), r) for r in rep.get('rows', [])]
+            rep_path.write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
+        print('Repackaging BDKG / BDKC caches via build_jc2_shaders.py --pack-only...', flush=True)
+        subprocess.run(['python3', str(ROOT / 'tools/build_jc2_shaders.py'), '--pack-only'], check=True)
+        return
 
     if args.only_7e:
         stem = 'vs_7E0105608F89A307'
@@ -329,6 +389,17 @@ def main():
         print(opt_res.stderr, file=sys.stderr)
         sys.exit(opt_res.returncode)
     print(opt_res.stdout.strip(), flush=True)
+
+    fma_files = 0
+    fma_repls = 0
+    for p in sorted(GLSL_DIR.glob('vs_*.glsl')):
+        orig = p.read_text(encoding='utf-8')
+        fixed, n = fix_vs_fma_invariance(orig)
+        if n > 0:
+            p.write_text(fixed, encoding='utf-8', newline='\n')
+            fma_files += 1
+            fma_repls += n
+    print(f'fix_vs_fma_invariance: {fma_repls} replacements across {fma_files} VS shaders', flush=True)
 
     glsl_files = sorted(GLSL_DIR.glob('*.glsl'))
     for d in (DKSH_DIR, LOGS_DIR):
