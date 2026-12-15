@@ -3,6 +3,13 @@
 **Experimental native port of *Just Cause 2* (Xbox 360) for Nintendo Switch via static PowerPC recompilation (`ReXGlue`) and `deko3d` (`renut_engine`)**
 
 > [!IMPORTANT]
+> **This porting project is closed indefinitely.**
+> Right now, running this game via emulation with frame generation on 4IFIR performs much better than what I was trying to squeeze out of stock tools without frame generation, etc.
+>
+> If you are reading this, please make an open-source frame generation solution for any CFW.
+> I do **not** support any statements made in the 4IFIR Telegram channel. Peace to everyone!
+>
+> ---
 > Original game binaries, recompiled guest C++ code, and game assets are copyrighted by their respective owners and are **NOT** included in this repository. You must provide your own legally owned Xbox 360 copy of *Just Cause 2*.
 
 ---
