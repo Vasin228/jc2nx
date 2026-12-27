@@ -190,6 +190,9 @@ inline std::atomic<uint64_t> g_prof_qpc_gt_ticks{0};
 inline std::atomic<bool> g_menu_open{false};
 inline std::atomic<int> g_menu_cursor{0};
 inline std::atomic<uint64_t> g_menu_saved_until_ms{0};
+inline std::atomic<uint64_t> g_menu_dump_until_ms{0};
+inline std::atomic<uint32_t> g_dump_frame_req{0};
+inline std::atomic<bool> g_dump_frame_active{false};
 
 inline thread_local int t_fence_wait_depth = 0;
 

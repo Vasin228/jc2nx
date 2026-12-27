@@ -33,7 +33,7 @@ namespace {
 class Jc2RamLogSink final : public spdlog::sinks::base_sink<std::mutex> {
  public:
   static constexpr size_t kReserveBytes = 131072;
-  static constexpr size_t kMaxBytes = 524288;
+  static constexpr size_t kMaxBytes = 2097152;
 
   Jc2RamLogSink() { buf_.reserve(kReserveBytes); }
 
@@ -283,7 +283,7 @@ int main(int argc, char* argv[]) {
     setvbuf(stderr, nullptr, _IONBF, 0);
   }
 
-  std::printf("=== Just Cause 2 Switch (p044-zprepass-bias-fix) ===\n");
+  std::printf("=== Just Cause 2 Switch (p058-lsfg) ===\n");
   std::fflush(stdout);
 
   static char default_arg0[] = "jc2";

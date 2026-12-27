@@ -39,18 +39,22 @@ namespace renut::gpu {
 
 int Jc2SrgbTexturesMode();
 bool Jc2SrgbRtOn();
+bool ColourMaterialiseLocked(HostTexture &d);
 uint32_t ColourHandOverSlotSrgbLocked(HostTexture &d, const plume::RenderComponentMapping &mapping,
                                       BindEffects *fx, plume::RenderFormat want_fmt);
+bool AnyPendingTextureExportBoundsLocked(u32 &min_base, u32 &max_end);
+extern uint64_t g_static_texture_epoch;
+void ResetJc2ShadowOffPrimed();
 
 namespace {
 
 // Fetch constant bits that describe the texture data (not sampling).
 constexpr u32 kDescMask[6] = {
     0xFFC003FFu,  // type, signs, pitch, tiled (not clamp modes)
-    0xFFFFFFFFu,  // format, endian, stacked, base address
+    0xFFFFF7FFu,  // format, endian, stacked, base address (not ClampPolicy bit 11)
     0xFFFFFFFFu,  // size
     0x0007FFFFu,  // number format, swizzle, exponent adjust (not filters)
-    0x000003FFu,  // vol filters (0..1) + mip min/max level (bits 2..9) to track streaming mip updates
+    0x000003FCu,  // mip min/max level (bits 2..9, not vol filters 0..1) to track streaming mip updates
     0xFFFFFE00u,  // dimension, packed mips, mip address (not border color)
 };
 
@@ -87,6 +91,22 @@ std::unordered_map<u32, HostTexture *> g_depth_words;
 // textures are views of memory, and a game may resolve through one header and
 // sample the same memory through another.
 std::unordered_map<u32, HostTexture *> g_resolve_targets;
+uint64_t g_resolve_bloom[4] = {};
+
+inline u32 ResolveBloomBit(u32 base_page) {
+  return ((base_page * 0x9E3779B1u) >> 24) & 255u;
+}
+inline void MarkResolveBloom(u32 base_page) {
+  const u32 bit = ResolveBloomBit(base_page);
+  g_resolve_bloom[bit >> 6] |= uint64_t(1) << (bit & 63u);
+}
+void RebuildResolveBloom() {
+  std::memset(g_resolve_bloom, 0, sizeof(g_resolve_bloom));
+  for (const auto &[page, ptr] : g_resolve_targets) {
+    if (ptr)
+      MarkResolveBloom(page);
+  }
+}
 std::unordered_map<uint64_t, uint32_t> g_samplers;  // sampler key -> slot
 std::vector<std::unique_ptr<plume::RenderSampler>> g_sampler_objects;
 uint64_t g_frame = 1;
@@ -230,7 +250,8 @@ uint32_t ComputeTextureMipLevels(const TextureFetch &fetch, uint32_t width, uint
   const u32 pow2_h = 1u << (border + (32 - u32(std::countl_zero(std::max(1u, height - 2 * border - 1)))));
   const bool packed_base = fetch.PackedMips() && (pow2_w <= 16 || pow2_h <= 16);
   const u32 max_mip_level = fetch.MaxMipLevel();
-  const bool has_mips = (fetch.MipPage() != 0) || packed_base || (fetch.PackedMips() && max_mip_level > 0);
+  const bool has_level1 = GetTextureLevelLayout(fetch, 1).page != 0;
+  const bool has_mips = has_level1 && ((fetch.MipPage() != 0) || packed_base || (fetch.PackedMips() && max_mip_level > 0));
   const u32 target_levels = max_mip_level > 0 ? std::min(max_mip_level + 1, size_levels) : size_levels;
   return (!has_mips || target_levels <= 1) ? 1 : target_levels;
 }
@@ -519,11 +540,25 @@ u32 FormatComponentCount(GpuTextureFormat format) {
 
 bool AllSigned(const TextureFetch &fetch) {
   const u32 count = FormatComponentCount(fetch.Format());
+  bool any_signed = false;
+  bool any_unsigned = false;
   for (u32 c = 0; c < count; ++c) {
-    if (fetch.Sign(c) != TextureSign::Signed)
-      return false;
+    if (fetch.Sign(c) == TextureSign::Signed) {
+      any_signed = true;
+    } else {
+      any_unsigned = true;
+    }
   }
-  return true;
+  if (any_signed && any_unsigned) {
+    static uint32_t mixed_sign_logs = 0;
+    if (mixed_sign_logs < 16) {
+      ++mixed_sign_logs;
+      RGPU_INFO("[texture-sign] mixed component signs fmt={} signs=({},{},{},{})",
+                u32(fetch.Format()), u32(fetch.Sign(0)), u32(fetch.Sign(1)),
+                u32(fetch.Sign(2)), u32(fetch.Sign(3)));
+    }
+  }
+  return any_signed && !any_unsigned;
 }
 
 bool FetchHasGammaSign(const TextureFetch &fetch) {
@@ -670,8 +705,8 @@ void KnowGuestExtent(const TextureFetch &fetch, HostTexture &t) {
 }
 
 // The ends SampleHash reads of a region, and the spans between them.
-constexpr uint32_t kSampleEndBytes = 256;
-constexpr uint32_t kSampleProbes = 64;
+constexpr uint32_t kSampleEndBytes = 64;
+constexpr uint32_t kSampleProbes = 8;
 constexpr uint32_t kSampleProbeBytes = 64;
 
 // Cheap content fingerprint of a tiled texture: the first and last 256 bytes
@@ -698,13 +733,7 @@ uint64_t SampleHash(const TextureFetch &fetch, HostTexture &t) {
   std::memcpy(gathered + at, masked_desc, sizeof(masked_desc));
   at += sizeof(masked_desc);
 
-  const uint8_t *base_ptr = fetch.BasePage() ? GuestPhysicalPtr<const uint8_t>(fetch.BasePage() << 12) : nullptr;
-  const uint8_t *mip_ptr = fetch.MipPage() ? GuestPhysicalPtr<const uint8_t>(fetch.MipPage() << 12) : nullptr;
   const uint8_t *sample_ptrs[2] = {nullptr, nullptr};
-  if (base_ptr)
-    __builtin_prefetch(base_ptr, 0, 0);
-  if (mip_ptr)
-    __builtin_prefetch(mip_ptr, 0, 0);
   for (u32 i = 0; i < 2; ++i) {
     const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
     if (!page || !size)
@@ -725,16 +754,6 @@ uint64_t SampleHash(const TextureFetch &fetch, HostTexture &t) {
         __builtin_prefetch(data + offset, 0, 0);
       }
     }
-  }
-
-  // Directly include first 64 bytes of base_data and mip_data
-  if (base_ptr) {
-    std::memcpy(gathered + at, base_ptr, 64);
-    at += 64;
-  }
-  if (mip_ptr) {
-    std::memcpy(gathered + at, mip_ptr, 64);
-    at += 64;
   }
 
   for (u32 i = 0; i < 2; ++i) {
@@ -1057,7 +1076,8 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   const u32 pow2_h = 1u << (border + (32 - u32(std::countl_zero(std::max(1u, height - 2 * border - 1)))));
   const bool packed_base = fetch.PackedMips() && (pow2_w <= 16 || pow2_h <= 16);
   const u32 max_mip_level = fetch.MaxMipLevel();
-  const bool has_mips = (fetch.MipPage() != 0) || packed_base || (fetch.PackedMips() && max_mip_level > 0);
+  const bool has_level1 = GetTextureLevelLayout(fetch, 1).page != 0;
+  const bool has_mips = has_level1 && ((fetch.MipPage() != 0) || packed_base || (fetch.PackedMips() && max_mip_level > 0));
   const u32 target_levels = max_mip_level > 0 ? std::min(max_mip_level + 1, size_levels) : size_levels;
   const u32 rt_requested_levels =
       (render_target && host_levels)
@@ -1067,6 +1087,18 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
                      ? rt_requested_levels
                      : ((!has_mips || target_levels <= 1) ? 1 : target_levels);
   if (!render_target) {
+    const int32_t exp_adj = int32_t(fetch.dword[3] << 13) >> 26;
+    const bool has_bias_sign = (fetch.Sign(0) == TextureSign::Biased || fetch.Sign(1) == TextureSign::Biased ||
+                                fetch.Sign(2) == TextureSign::Biased || fetch.Sign(3) == TextureSign::Biased);
+    if (exp_adj != 0 || has_bias_sign) {
+      static uint32_t exp_bias_logs = 0;
+      if (exp_bias_logs < 16) {
+        ++exp_bias_logs;
+        RGPU_INFO("[texture-exp-bias] #{} {}x{} fmt={} exp_adj={} signs=({},{},{},{})",
+                  exp_bias_logs, width, height, u32(fetch.Format()), exp_adj,
+                  u32(fetch.Sign(0)), u32(fetch.Sign(1)), u32(fetch.Sign(2)), u32(fetch.Sign(3)));
+      }
+    }
     const bool is_contiguous_mips = (fetch.MipPage() == 0) && !packed_base && fetch.PackedMips() && max_mip_level > 0;
     const bool signed_subcomp = is_signed && FormatComponentCount(fetch.Format()) < 4;
     if (fetch.Dimension() == TextureDimension::Tex2D) {
@@ -1099,11 +1131,12 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   const uint32_t bs = render_target ? 1 : t.info.block_size;
   const uint32_t w = scale.Size((t.width + bs - 1) / bs * bs);
   const uint32_t h = scale.Size((t.height + bs - 1) / bs * bs);
+  const uint32_t host_levels_max = 32 - uint32_t(std::countl_zero(std::max(w, h)));
+  t.mip_levels = std::min(t.mip_levels, host_levels_max);
   t.extra_levels = 0;
   if (render_target && host_levels && t.mip_levels == 1 && t.dimension == TextureDimension::Tex2D &&
       State().texture_mip_ps) {
     // No more than the host size has.
-    const uint32_t host_levels_max = 32 - uint32_t(std::countl_zero(std::max(w, h)));
     t.extra_levels = std::min(ExtraLevels(scale), host_levels_max - 1);
     t.mip_levels += t.extra_levels;
   }
@@ -1187,6 +1220,9 @@ void MaskedDesc(const TextureFetch &fetch, u32 out[6]) {
 
 void Retire(HostTexture &t) {
   ++g_texture_epoch;  // banjo-nx (CPU proposal 2)
+  ++g_static_texture_epoch;
+  if (t.width == 1024u && t.height == 3072u)
+    ResetJc2ShadowOffPrimed();
   ExportTextureSeqMap().erase(&t);
   DepthHandOverForgetLocked(t);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
   ColourHandOverForgetLocked(t);  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
@@ -1232,8 +1268,10 @@ void Retire(HostTexture &t) {
     t.words.reset();
     std::erase_if(g_depth_words, [&t](const auto &entry) { return entry.second == &t; });
   }
-  if (t.render_target)
-    std::erase_if(g_resolve_targets, [&t](const auto &entry) { return entry.second == &t; });
+  if (t.render_target) {
+    if (std::erase_if(g_resolve_targets, [&t](const auto &entry) { return entry.second == &t; }) > 0)
+      RebuildResolveBloom();
+  }
 }
 
 // Two descriptions of the same data: the same memory, format, endianness, size
@@ -1241,9 +1279,10 @@ void Retire(HostTexture &t) {
 // the same memory may still differ in pitch, swizzle or mip fields.
 bool SameData(const u32 a[6], const u32 b[6]) {
   constexpr u32 kDimensionMask = 0x600u;  // fetch dword 5 bits 9-10
-  const u32 fmt_a = a[1] & 0x3Fu, fmt_b = b[1] & 0x3Fu;
-  const bool same_word1 = (a[1] == b[1]) ||
-      ((a[1] & ~0x3Fu) == (b[1] & ~0x3Fu) &&
+  const u32 a1 = a[1] & ~0x800u, b1 = b[1] & ~0x800u;
+  const u32 fmt_a = a1 & 0x3Fu, fmt_b = b1 & 0x3Fu;
+  const bool same_word1 = (a1 == b1) ||
+      ((a1 & ~0x3Fu) == (b1 & ~0x3Fu) &&
        FormatBitsPerPixel(GpuTextureFormat(fmt_a)) == FormatBitsPerPixel(GpuTextureFormat(fmt_b)));
   return same_word1 && a[2] == b[2] && (a[5] & kDimensionMask) == (b[5] & kDimensionMask);
 }
@@ -1252,7 +1291,11 @@ bool SameData(const u32 a[6], const u32 b[6]) {
 // when it holds the same data (SameData). Only the GPU has what the resolve
 // wrote.
 HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 desc[6]) {
-  auto it = g_resolve_targets.find(fetch.BasePage());
+  const u32 base_page = fetch.BasePage();
+  const u32 bit = ResolveBloomBit(base_page);
+  if (((g_resolve_bloom[bit >> 6] >> (bit & 63u)) & 1ull) == 0ull)
+    return nullptr;
+  auto it = g_resolve_targets.find(base_page);
   if (it == g_resolve_targets.end())
     return nullptr;
   HostTexture *resolved = it->second;
@@ -1353,22 +1396,37 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   MaskedDesc(fetch, desc);
 
   auto &slot = TextureSlot(texture_va);
+  std::unique_ptr<HostTexture> old_slot;
   if (slot && (!slot->render_target || std::memcmp(slot->desc, desc, sizeof(desc)) != 0 ||
-               !slot->texture || slot->host_format != format || slot->scale != scale ||
-               (!depth && slot->mip_levels < min_mip_levels))) {
+               !slot->texture || slot->host_format != format || slot->scale != scale)) {
     Retire(*slot);
+    slot.reset();
+  } else if (slot && !depth && slot->mip_levels < min_mip_levels) {
+    old_slot = std::move(slot);
     slot.reset();
   }
   if (!slot) {
+    u32 target_min_mips = depth ? 1u : min_mip_levels;
+    if (old_slot) {
+      u32 w = 0, h = 0, d = 0;
+      fetch.Size(w, h, d);
+      const u32 largest = std::max({w, h, fetch.Dimension() == TextureDimension::Tex3D ? d : 1u});
+      const u32 size_levels = 32 - u32(std::countl_zero(std::max(1u, largest)));
+      target_min_mips = std::max(target_min_mips, size_levels);
+    }
     slot = std::make_unique<HostTexture>();
     slot->guest_va = texture_va;
     std::memcpy(slot->desc, desc, sizeof(desc));
     // A depth destination has one component, which the swizzle places.
     if (!Create(*slot, fetch, true, format, !depth && (fetch.Swizzle() & 7) != 0, scale, !depth,
-                depth ? 1u : min_mip_levels)) {
+                target_min_mips)) {
       RGPU_ERROR("Resolve destination {:08X}: {}x{} target creation failed", texture_va,
                  slot->width, slot->height);
       Retire(*slot);
+      slot.reset();
+      if (old_slot) {
+        slot = std::move(old_slot);
+      }
       return nullptr;
     }
     // A new render target has no defined content, and D3D12 wants it
@@ -1376,6 +1434,21 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
       TransitionTextureLocked(slot.get(), plume::RenderTextureLayout::COLOR_WRITE);
       cmd->discardTexture(slot->texture.get());
+      if (old_slot && (old_slot->gpu_written || old_slot->uploaded) && old_slot->texture) {
+        if (old_slot->colour_from || old_slot->colour_current)
+          ColourMaterialiseLocked(*old_slot);
+        const u32 copy_mips = std::min(old_slot->mip_levels, slot->mip_levels);
+        TransitionTextureLocked(old_slot.get(), plume::RenderTextureLayout::COPY_SOURCE);
+        TransitionTextureLocked(slot.get(), plume::RenderTextureLayout::COPY_DEST);
+        for (u32 m = 0; m < copy_mips; ++m) {
+          cmd->copyTextureRegion(
+              plume::RenderTextureCopyLocation::Subresource(slot->texture.get(), m, 0),
+              plume::RenderTextureCopyLocation::Subresource(old_slot->texture.get(), m, 0));
+        }
+      }
+    }
+    if (old_slot) {
+      Retire(*old_slot);
     }
   }
   slot->gpu_written = true;
@@ -1384,7 +1457,9 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   HostTexture *&entry = g_resolve_targets[fetch.BasePage()];
   if (entry != slot.get()) {
     entry = slot.get();
+    MarkResolveBloom(fetch.BasePage());
     ++g_texture_epoch;  // banjo-nx (2026-10-19, render-thread proposal 3): ResolvedAlias's answer changes
+    ++g_static_texture_epoch;
   }
   return slot.get();
 }
@@ -1592,6 +1667,7 @@ void EvictColdTexturesLocked(uint64_t reserve) {
 uint64_t g_texture_frame = 1;  // banjo-nx (2026-10-19): g_frame, read inline by TextureFrameLocked
 
 uint64_t g_texture_epoch = 1;  // banjo-nx (2026-10-19, CPU proposal 2)
+uint64_t g_static_texture_epoch = 1;  // Static non-RT textures (bumped only on Retire / new resolve BasePage)
 uint64_t g_depth_epoch = 1;    // banjo-nx (2026-10-19, render-thread proposal 3)
 
 void AdvanceTextureFrameLocked() {
@@ -1716,7 +1792,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       const bool same_shape_and_swizzle =
           fetch.IsTexture() && same_pages &&
           ((fetch.dword[0] & 0xFFC003FFu) == (device_fetch.dword[0] & 0xFFC003FFu)) &&
-          ((fetch.dword[1] & 0xFFFu) == (device_fetch.dword[1] & 0xFFFu)) &&
+          ((fetch.dword[1] & 0x7FFu) == (device_fetch.dword[1] & 0x7FFu)) &&
           (fetch.dword[2] == device_fetch.dword[2]) &&
           ((fetch.dword[3] & 0x0007FFFFu) == (device_fetch.dword[3] & 0x0007FFFFu)) &&
           ((fetch.dword[5] & 0x600u) == (device_fetch.dword[5] & 0x600u));
@@ -1968,7 +2044,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     CopyDepthWords(t, *depth_source);
   } else if (!t.gpu_written) {
     bool handled_by_gpu_export = false;
-    if (CanGpuUpdateTextureFromExport(fetch)) {
+    u32 exp_min = 0, exp_max = 0;
+    const u32 fast_base_phys = fetch.BasePage() << 12;
+    if (fast_base_phys && AnyPendingTextureExportBoundsLocked(exp_min, exp_max) &&
+        fast_base_phys < exp_max && (uint64_t(fast_base_phys) + (16u << 20)) > exp_min &&
+        CanGpuUpdateTextureFromExport(fetch)) {
       u32 pages[2], sizes[2];
       TextureGuestExtent(fetch, pages, sizes);
       static std::vector<TextureExportPiece> exp_pieces;
@@ -2673,7 +2753,7 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale, b
   desc.comparisonFunc = plume::RenderComparisonFunction::NEVER;
 
   if (effective_max_mip > 0 && lod_scale.Factor() > 1.0f) {
-    desc.minLOD = 0.0f;
+    desc.minLOD = (fetch.BasePage() == 0 && fetch.MipPage() != 0) ? std::max(desc.minLOD, 1.0f) : 0.0f;
     if (desc.minFilter == plume::RenderFilter::LINEAR) {
       desc.maxLOD = std::min(float(effective_max_mip), std::log2(lod_scale.Factor()));
       desc.mipmapMode = plume::RenderMipmapMode::LINEAR;
@@ -2687,6 +2767,7 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale, b
   default: desc.borderColor = plume::RenderBorderColor::OPAQUE_BLACK; break;
   }
   const int32_t bias_quantized = int32_t(std::lround(desc.mipLODBias * 32.0f));
+  const uint32_t bias_bits = uint32_t(bias_quantized) & 0x3FFu;
   uint64_t key = uint64_t(desc.addressU) |
                  uint64_t(desc.addressV) << 4 |
                  uint64_t(desc.addressW) << 8 |
@@ -2696,13 +2777,14 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale, b
                  uint64_t(desc.maxAnisotropy) << 18 |
                  uint64_t(effective_max_mip & 0xF) << 24 |
                  uint64_t(uint32_t(fetch.MipFilter()) & 0x3) << 28 |
-                 uint64_t(uint8_t(bias_quantized)) << 30 |
+                 uint64_t(bias_bits & 0xFFu) << 30 |
                  uint64_t(uint32_t(desc.borderColor) & 0x3) << 38 |
                  uint64_t(lod_scale.code & 0xF) << 40 |
                  uint64_t(effective_has_mips ? 1ull : 0ull) << 44 |
                  uint64_t(desc.comparisonEnabled ? 1ull : 0ull) << 45 |
                  uint64_t(uint32_t(desc.comparisonFunc) & 0x7) << 46 |
-                 uint64_t(min_mip_level & 0xF) << 49;
+                 uint64_t(min_mip_level & 0xF) << 49 |
+                 uint64_t((bias_bits >> 8) & 0x3u) << 53;
   auto it = g_samplers.find(key);
   if (it != g_samplers.end())
     return it->second;

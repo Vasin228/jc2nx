@@ -86,6 +86,17 @@ def prepare_and_build_xenos_recomp(upstream_root: Path, dxc_root: Path) -> tuple
         )
         common_h.write_text(common_text, encoding='utf-8', newline='\n')
 
+    # Patch shader_recompiler.cpp so SQ_PROGRAM_CNTL::param_gen (field8 & 0x40000u) emits iPointCoord
+    # even when (fieldC & 0xFF) == 0 (ps_90D92027EE3DCEBD, ps_13E98F1F3817DC9B).
+    recomp_cpp = xr_src / 'shader_recompiler.cpp'
+    recomp_text = recomp_cpp.read_text(encoding='utf-8')
+    old_param_gen = 'if (isPixelShader && (shader->fieldC & 0x6) != 0 && i == ((shader->fieldC >> 8) & 0xFF))'
+    new_param_gen = 'if (isPixelShader && ((shader->field8 & 0x40000u) != 0 || (shader->fieldC & 0x6) != 0) && i == ((shader->fieldC >> 8) & 0xFF))'
+    if new_param_gen not in recomp_text:
+        if old_param_gen not in recomp_text:
+            raise AssertionError('Expected param_gen check not found in shader_recompiler.cpp')
+        recomp_cpp.write_text(recomp_text.replace(old_param_gen, new_param_gen, 1), encoding='utf-8', newline='\n')
+
     inc_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(common_h, inc_dir / 'shader_common.h')
 

@@ -21,6 +21,22 @@ endif()
 set(REXGLUE_SDK_DIR "${_default_sdk}" CACHE PATH "ReXGlue SDK root")
 set(REXGLUE_SDK_THIRDPARTY "${REXGLUE_SDK_DIR}/thirdparty" CACHE PATH "ReXGlue SDK thirdparty root")
 
+set(JC2_PGO "off" CACHE STRING "PGO mode: off, generate, use")
+set(JC2_PGO_DIR "" CACHE PATH "Directory holding merged .gcda files for JC2_PGO=use")
+set(JC2_PGO_FLAGS "")
+set(JC2_PGO_DEFS "")
+if(JC2_PGO STREQUAL "generate")
+  set(JC2_PGO_FLAGS -fprofile-generate -fno-profile-values -fprofile-update=single -fprofile-info-section=gcov_info)
+  set(JC2_PGO_DEFS JC2_PGO_GENERATE=1)
+  message(STATUS "jc2 PGO mode: GENERATE")
+elseif(JC2_PGO STREQUAL "use")
+  if(JC2_PGO_DIR STREQUAL "")
+    message(FATAL_ERROR "JC2_PGO=use requires JC2_PGO_DIR")
+  endif()
+  set(JC2_PGO_FLAGS "-fprofile-use=${JC2_PGO_DIR}" -fprofile-correction -fno-profile-values -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch)
+  message(STATUS "jc2 PGO mode: USE (${JC2_PGO_DIR})")
+endif()
+
 set(JC2_GPU "${RENUT_UPSTREAM_DIR}/src/renut_engine/gpu")
 set(JC2_TRANSLATOR "${RENUT_UPSTREAM_DIR}/thirdparty/reblue-XenosRecomp")
 
@@ -32,9 +48,11 @@ set(PLUME_SWITCH_UAM_DIR "${RENUT_UPSTREAM_DIR}/thirdparty/uam" CACHE PATH "" FO
 add_subdirectory("${RENUT_UPSTREAM_DIR}/thirdparty/plume" "${CMAKE_BINARY_DIR}/plume")
 get_target_property(_jc2_plume_srcs plume SOURCES)
 list(TRANSFORM _jc2_plume_srcs REPLACE ".*/plume_deko3d\\.cpp$" "${JC2_ROOT}/integration/renut_overrides/patched_plume_deko3d.cpp")
+list(TRANSFORM _jc2_plume_srcs REPLACE ".*/plume_deko3d_commands\\.cpp$" "${JC2_ROOT}/integration/renut_overrides/patched_plume_deko3d_commands.cpp")
 set_property(TARGET plume PROPERTY SOURCES "${_jc2_plume_srcs}")
+target_include_directories(plume PRIVATE "${JC2_ROOT}/adapter")
 message(STATUS "jc2 plume SOURCES = ${_jc2_plume_srcs}")
-target_compile_options(plume PRIVATE -O3)
+target_compile_options(plume PRIVATE -O3 ${JC2_PGO_FLAGS})
 
 file(GLOB jc2_zstd_sources "${JC2_TRANSLATOR}/thirdparty/zstd/lib/common/*.c"
                            "${JC2_TRANSLATOR}/thirdparty/zstd/lib/decompress/*.c")
@@ -102,7 +120,10 @@ target_include_directories(jc2_renut_core PRIVATE
     "${REXGLUE_SDK_THIRDPARTY}/o1heap/o1heap"
     "${JC2_TRANSLATOR}/XenosRecomp")
 target_link_libraries(jc2_renut_core PRIVATE plume jc2_renut_zstd jc2_renut_smolv jc2_renut_xxhash)
-target_compile_options(jc2_renut_core PRIVATE -O3 -fno-math-errno -ffp-contract=fast)
+target_compile_options(jc2_renut_core PRIVATE -O3 -fno-math-errno -ffp-contract=fast -ftls-model=local-exec -fomit-frame-pointer ${JC2_PGO_FLAGS})
+if(JC2_PGO_DEFS)
+  target_compile_definitions(jc2_renut_core PRIVATE ${JC2_PGO_DEFS})
+endif()
 
 get_target_property(jc2_core_includes jc2_renut_core INCLUDE_DIRECTORIES)
 get_target_property(jc2_core_defines jc2_renut_core COMPILE_DEFINITIONS)
@@ -117,10 +138,34 @@ macro(jc2_adapter_lib name)
   target_include_directories(${name} PRIVATE ${jc2_core_includes})
   target_compile_definitions(${name} PRIVATE ${jc2_core_defines})
   target_link_libraries(${name} PRIVATE plume)
-  target_compile_options(${name} PRIVATE -O3)
+  target_compile_options(${name} PRIVATE -O3 -ftls-model=local-exec -fomit-frame-pointer ${JC2_PGO_FLAGS})
 endmacro()
 
 jc2_adapter_lib(jc2_renut_tuning "${JC2_ROOT}/adapter/renut_tuning_shims.cpp")
+add_library(jc2_renut_pgo OBJECT "${JC2_ROOT}/adapter/jc2_pgo.cpp")
+target_include_directories(jc2_renut_pgo BEFORE PRIVATE "${JC2_ROOT}/adapter")
+target_compile_definitions(jc2_renut_pgo PRIVATE ${jc2_core_defines})
+target_compile_options(jc2_renut_pgo PRIVATE -O2 -ftls-model=local-exec)
+
+if(DEFINED ENV{LSFG_THIRD_PARTY_DIR} AND NOT "$ENV{LSFG_THIRD_PARTY_DIR}" STREQUAL "")
+  set(_default_lsfg_tp "$ENV{LSFG_THIRD_PARTY_DIR}")
+else()
+  get_filename_component(_default_lsfg_tp "${JC2_ROOT}/../megabonk-nx-installer/thirdparty" ABSOLUTE)
+endif()
+set(LSFG_THIRD_PARTY_DIR "${_default_lsfg_tp}" CACHE PATH "lsfg-deko3d and spirv-cross thirdparty root")
+
+add_library(jc2_lsfg OBJECT
+    "${JC2_ROOT}/adapter/jc2_lsfg.cpp"
+    "${JC2_ROOT}/integration/lsfg/lsfg_dxbc.cpp"
+    "${JC2_ROOT}/integration/lsfg/lsfg_prepare.cpp"
+    "${JC2_ROOT}/integration/lsfg/lsfg_translate.cpp")
+target_include_directories(jc2_lsfg BEFORE PRIVATE
+    "${JC2_ROOT}/adapter"
+    "${JC2_ROOT}/integration/lsfg"
+    "${LSFG_THIRD_PARTY_DIR}/lsfg-deko3d/include"
+    "${LSFG_THIRD_PARTY_DIR}/spirv-cross")
+target_compile_definitions(jc2_lsfg PRIVATE __SWITCH__)
+target_compile_options(jc2_lsfg PRIVATE -O2 -ftls-model=local-exec -fexceptions -Wno-unused-function -Wno-sign-compare)
 jc2_adapter_lib(jc2_renut_resource_hooks
     "${JC2_GPU}/d3d/hooks/shader.cpp"
     "${JC2_ROOT}/adapter/shader_capture.cpp"

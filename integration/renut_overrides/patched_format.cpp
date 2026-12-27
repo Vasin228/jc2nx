@@ -6,6 +6,8 @@
 #include "renut_engine/gpu/backend/backend.h"      // banjo-nx (2026-10-19): IsDeko3D
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // banjo-nx (2026-10-19): Depth24On
 
+#include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace renut::gpu {
@@ -178,13 +180,19 @@ TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) 
     return expand(F::R8G8B8A8_UNORM, C::R4G4B4A4, 2, 4);
   case T::Fmt2_10_10_10:
   case T::Fmt2_10_10_10_As16_16_16_16:
-    return expand(F::R16G16B16A16_UNORM, C::R10G10B10A2, 4, 8);
+    return is_signed ? expand(F::R16G16B16A16_SNORM, C::R10G10B10A2_Snorm, 4, 8)
+                     : expand(F::R16G16B16A16_UNORM, C::R10G10B10A2, 4, 8);
+  case T::Fmt2_10_10_10_Float:
+  case T::Fmt2_10_10_10_Float_Edram:
+    return expand(F::R16G16B16A16_FLOAT, C::R10G10B10A2_Float, 4, 8);
   case T::Fmt11_11_10:
   case T::Fmt11_11_10_As16_16_16_16:
-    return expand(F::R16G16B16A16_UNORM, C::R11G11B10, 4, 8);
+    return is_signed ? expand(F::R16G16B16A16_SNORM, C::R11G11B10_Snorm, 4, 8)
+                     : expand(F::R16G16B16A16_UNORM, C::R11G11B10, 4, 8);
   case T::Fmt10_11_11:
   case T::Fmt10_11_11_As16_16_16_16:
-    return expand(F::R16G16B16A16_UNORM, C::R10G11B11, 4, 8);
+    return is_signed ? expand(F::R16G16B16A16_SNORM, C::R10G11B11_Snorm, 4, 8)
+                     : expand(F::R16G16B16A16_UNORM, C::R10G11B11, 4, 8);
   case T::FmtDXT1:
   case T::FmtDXT1_As16_16_16_16:
     return bc(F::BC1_UNORM, 8);
@@ -242,6 +250,27 @@ inline uint8_t Expand(uint32_t value, uint32_t bits) {
 inline uint16_t Expand16(uint32_t value, uint32_t bits) {
   const uint32_t max = (1u << bits) - 1;
   return uint16_t((uint64_t(value) * 65535u + max / 2) / max);
+}
+
+inline int16_t ExpandSigned16(uint32_t raw, uint32_t bits) {
+  const int32_t shift_se = 32 - int32_t(bits);
+  const int32_t s = int32_t(raw << shift_se) >> shift_se;
+  const int32_t max_pos = (1 << (bits - 1)) - 1;
+  const int32_t scaled = (s * 32767) / max_pos;
+  return int16_t(std::clamp<int32_t>(scaled, -32767, 32767));
+}
+
+inline uint16_t Float7e3ToHalf(uint32_t raw10) {
+  const uint32_t mant = raw10 & 0x7Fu;
+  const uint32_t exp = (raw10 >> 7) & 0x7u;
+  if (exp == 0) {
+    if (mant == 0)
+      return 0;
+    const uint32_t lz = uint32_t(std::countl_zero(mant)) - 25u;
+    const uint32_t norm_mant = (mant << (lz + 1u)) & 0x7Fu;
+    return uint16_t(((12u - lz) << 10) | (norm_mant << 3));
+  }
+  return uint16_t(((exp + 12u) << 10) | (mant << 3));
 }
 
 } // namespace
@@ -305,6 +334,49 @@ void ConvertTexels(TexelConversion conversion, const uint8_t *src, uint8_t *dst,
           continue;
         }
         out[c] = Expand16((v >> shift) & ((1u << bits[c]) - 1), bits[c]);
+        shift += bits[c];
+      }
+      std::memcpy(dst, out, 8);
+    }
+    break;
+  }
+  case TexelConversion::R10G10B10A2_Float: {
+    static constexpr uint16_t kAlpha2ToHalf[4] = {0x0000u, 0x3555u, 0x3955u, 0x3C00u};
+    for (uint32_t i = 0; i < count; ++i, src += 4, dst += 8) {
+      uint32_t v;
+      std::memcpy(&v, src, 4);
+      const uint16_t out[4] = {
+          Float7e3ToHalf(v & 0x3FFu),
+          Float7e3ToHalf((v >> 10) & 0x3FFu),
+          Float7e3ToHalf((v >> 20) & 0x3FFu),
+          kAlpha2ToHalf[(v >> 30) & 0x3u],
+      };
+      std::memcpy(dst, out, 8);
+    }
+    break;
+  }
+  case TexelConversion::R10G10B10A2_Snorm:
+  case TexelConversion::R11G11B10_Snorm:
+  case TexelConversion::R10G11B11_Snorm: {
+    uint32_t bits[4];
+    if (conversion == TexelConversion::R10G10B10A2_Snorm) {
+      bits[0] = 10, bits[1] = 10, bits[2] = 10, bits[3] = 2;
+    } else if (conversion == TexelConversion::R11G11B10_Snorm) {
+      bits[0] = 11, bits[1] = 11, bits[2] = 10, bits[3] = 0;
+    } else {
+      bits[0] = 10, bits[1] = 11, bits[2] = 11, bits[3] = 0;
+    }
+    for (uint32_t i = 0; i < count; ++i, src += 4, dst += 8) {
+      uint32_t v;
+      std::memcpy(&v, src, 4);
+      int16_t out[4];
+      uint32_t shift = 0;
+      for (uint32_t c = 0; c < 4; ++c) {
+        if (!bits[c]) {
+          out[c] = 0x7FFF;
+          continue;
+        }
+        out[c] = ExpandSigned16((v >> shift) & ((1u << bits[c]) - 1), bits[c]);
         shift += bits[c];
       }
       std::memcpy(dst, out, 8);

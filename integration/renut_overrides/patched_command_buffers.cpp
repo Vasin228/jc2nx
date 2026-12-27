@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -39,6 +40,7 @@ REXCVAR_DECLARE(bool, sa2_renut_setter_marks_check);
 namespace renut::gpu {
 
 void ForgetSnapshotDeltasForDevice(const d3d::Device *device);
+void ResetTextureStateChainLocked();
 
 namespace {
 
@@ -161,9 +163,71 @@ struct Op {
   u32 command_buffer = 0;
 };
 
+struct RawByteBuffer {
+  u8 *ptr_ = nullptr;
+  size_t size_ = 0;
+  size_t cap_ = 0;
+
+  RawByteBuffer() = default;
+  ~RawByteBuffer() { std::free(ptr_); }
+  RawByteBuffer(const RawByteBuffer &) = delete;
+  RawByteBuffer &operator=(const RawByteBuffer &) = delete;
+  RawByteBuffer(RawByteBuffer &&o) noexcept : ptr_(o.ptr_), size_(o.size_), cap_(o.cap_) {
+    o.ptr_ = nullptr;
+    o.size_ = o.cap_ = 0;
+  }
+  RawByteBuffer &operator=(RawByteBuffer &&o) noexcept {
+    if (this != &o) {
+      std::free(ptr_);
+      ptr_ = o.ptr_;
+      size_ = o.size_;
+      cap_ = o.cap_;
+      o.ptr_ = nullptr;
+      o.size_ = o.cap_ = 0;
+    }
+    return *this;
+  }
+
+  u8 *data() noexcept { return ptr_; }
+  const u8 *data() const noexcept { return ptr_; }
+  u8 *end() noexcept { return ptr_ + size_; }
+  size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return cap_; }
+  void clear() noexcept { size_ = 0; }
+
+  void reserve(size_t needed) {
+    if (needed <= cap_)
+      return;
+    size_t new_cap = cap_ ? cap_ * 2 : 4096;
+    while (new_cap < needed)
+      new_cap *= 2;
+    u8 *p = static_cast<u8 *>(std::realloc(ptr_, new_cap));
+    if (!p)
+      std::abort();
+    ptr_ = p;
+    cap_ = new_cap;
+  }
+
+  // Uninitialized resize for scratch/arena writes that overwrite the range right after.
+  void resize(size_t n) {
+    if (n > cap_)
+      reserve(n);
+    size_ = n;
+  }
+
+  void insert(u8 *, const u8 *first, const u8 *last) {
+    const size_t n = static_cast<size_t>(last - first);
+    const size_t old = size_;
+    resize(old + n);
+    if (n)
+      std::memcpy(ptr_ + old, first, n);
+  }
+};
+
 struct HostCommandBuffer {
   std::vector<Op> ops;
-  std::vector<u8> arena;
+  RawByteBuffer arena;
+  bool has_nested_run = false;
 };
 
 // Vertex data of a recorded Begin*Vertices draw, still being written.
@@ -245,6 +309,7 @@ std::shared_ptr<HostCommandBuffer> NewBuffer() {
   if (buffer) {
     buffer->ops.clear();
     buffer->arena.clear();
+    buffer->has_nested_run = false;
   } else {
     buffer = std::make_unique<HostCommandBuffer>();
   }
@@ -628,6 +693,18 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
   bool prev_restored_targets = false;
   bool prev_restored_window = false;
   bool prev_restored_vport = false;
+  if (depth == 0) {
+    ResetTextureStateChainLocked();
+  }
+  const bool run_has_targets = any_nonzero_u32(running + kTargetsOffset, 5);
+  u32 run_win_br = 0;
+  std::memcpy(&run_win_br, running + kWindowOffset + offsetof(d3d::WindowPacket, WindowScissorBR),
+              sizeof(u32));
+  u32 run_vpx = 0, run_vpy = 0;
+  std::memcpy(&run_vpx, running + kVportOffset + 0 * sizeof(u32), sizeof(u32));
+  std::memcpy(&run_vpy, running + kVportOffset + 2 * sizeof(u32), sizeof(u32));
+  const bool run_has_vport = (run_vpx != 0 || run_vpy != 0);
+
   for (const Op &op : buffer.ops) {
     const uint64_t op_t0 = perf_on ? timeshift::telemetry::NowTicks() : 0;
     ApplyState(state, buffer.arena.data() + op.state, op.plain_dirty, op.vs_dirty, op.ps_dirty);
@@ -636,7 +713,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
 
     // Inherit unset RT/DS, WindowPacket, and Viewport from the running device for worker command buffers.
     bool restored_targets = false;
-    if (!any_nonzero_u32(state + kTargetsOffset, 5) && any_nonzero_u32(running + kTargetsOffset, 5)) {
+    if (run_has_targets && !any_nonzero_u32(state + kTargetsOffset, 5)) {
       std::memcpy(state + kTargetsOffset, running + kTargetsOffset, kTargetsBytes);
       restored_targets = true;
       const uint64_t hit = ++s_inherit_targets;
@@ -647,36 +724,37 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     }
 
     bool restored_window = false;
-    u8 saved_window[kWindowBytes] = {};
-    u32 state_win_br = 0, run_win_br = 0;
-    std::memcpy(&state_win_br, state + kWindowOffset + offsetof(d3d::WindowPacket, WindowScissorBR), sizeof(u32));
-    std::memcpy(&run_win_br, running + kWindowOffset + offsetof(d3d::WindowPacket, WindowScissorBR), sizeof(u32));
-    if (state_win_br == 0 && run_win_br != 0) {
-      std::memcpy(saved_window, state + kWindowOffset, kWindowBytes);
-      std::memcpy(state + kWindowOffset, running + kWindowOffset, kWindowBytes);
-      restored_window = true;
-      const uint64_t hit = ++s_inherit_window;
-      if (hit == 1 || hit == 5 || (timeshift::telemetry::g_verbose_log_on && (hit == 1000 || (hit % 50000) == 0))) {
-        RGPU_INFO("[cmdbuf] inherited WindowPacket from running device (hit={}, cb=0x{:08X}, depth={})",
-                  hit, command_buffer_va, depth);
+    u8 saved_window[kWindowBytes];
+    if (run_win_br != 0) {
+      u32 state_win_br = 0;
+      std::memcpy(&state_win_br, state + kWindowOffset + offsetof(d3d::WindowPacket, WindowScissorBR), sizeof(u32));
+      if (state_win_br == 0) {
+        std::memcpy(saved_window, state + kWindowOffset, kWindowBytes);
+        std::memcpy(state + kWindowOffset, running + kWindowOffset, kWindowBytes);
+        restored_window = true;
+        const uint64_t hit = ++s_inherit_window;
+        if (hit == 1 || hit == 5 || (timeshift::telemetry::g_verbose_log_on && (hit == 1000 || (hit % 50000) == 0))) {
+          RGPU_INFO("[cmdbuf] inherited WindowPacket from running device (hit={}, cb=0x{:08X}, depth={})",
+                    hit, command_buffer_va, depth);
+        }
       }
     }
 
     bool restored_vport = false;
-    u8 saved_vport[kVportBytes] = {};
-    u32 state_vpx = 0, state_vpy = 0, run_vpx = 0, run_vpy = 0;
-    std::memcpy(&state_vpx, state + kVportOffset + 0 * sizeof(u32), sizeof(u32));
-    std::memcpy(&state_vpy, state + kVportOffset + 2 * sizeof(u32), sizeof(u32));
-    std::memcpy(&run_vpx, running + kVportOffset + 0 * sizeof(u32), sizeof(u32));
-    std::memcpy(&run_vpy, running + kVportOffset + 2 * sizeof(u32), sizeof(u32));
-    if (state_vpx == 0 && state_vpy == 0 && (run_vpx != 0 || run_vpy != 0)) {
-      std::memcpy(saved_vport, state + kVportOffset, kVportBytes);
-      std::memcpy(state + kVportOffset, running + kVportOffset, kVportBytes);
-      restored_vport = true;
-      const uint64_t hit = ++s_inherit_vport;
-      if (hit == 1 || hit == 5 || (timeshift::telemetry::g_verbose_log_on && (hit == 1000 || (hit % 50000) == 0))) {
-        RGPU_INFO("[cmdbuf] inherited Viewport from running device (hit={}, cb=0x{:08X}, depth={})",
-                  hit, command_buffer_va, depth);
+    u8 saved_vport[kVportBytes];
+    if (run_has_vport) {
+      u32 state_vpx = 0, state_vpy = 0;
+      std::memcpy(&state_vpx, state + kVportOffset + 0 * sizeof(u32), sizeof(u32));
+      std::memcpy(&state_vpy, state + kVportOffset + 2 * sizeof(u32), sizeof(u32));
+      if (state_vpx == 0 && state_vpy == 0) {
+        std::memcpy(saved_vport, state + kVportOffset, kVportBytes);
+        std::memcpy(state + kVportOffset, running + kVportOffset, kVportBytes);
+        restored_vport = true;
+        const uint64_t hit = ++s_inherit_vport;
+        if (hit == 1 || hit == 5 || (timeshift::telemetry::g_verbose_log_on && (hit == 1000 || (hit % 50000) == 0))) {
+          RGPU_INFO("[cmdbuf] inherited Viewport from running device (hit={}, cb=0x{:08X}, depth={})",
+                    hit, command_buffer_va, depth);
+        }
       }
     }
 
@@ -736,11 +814,13 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     case OpKind::Run:
       g_chain_hint = {};
       chain_valid = false;
+      ResetTextureStateChainLocked();
       // The nested buffer runs on this op's state: complete its constants.
       // Idempotent: the inherited groups are rewritten on every run.
       MergeInherited(state, running, op.vs_set, kVertexShaderF);
       MergeInherited(state, running, op.ps_set, kPixelShaderF);
       Replay(state, buffers, op.command_buffer, depth + 1, predication & Predication(state));
+      ResetTextureStateChainLocked();
       break;
     }
 
@@ -754,6 +834,9 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     if (perf_on) rt_apply_ticks += timeshift::telemetry::NowTicks() - op_t2;
   }
   g_chain_hint = {};
+  if (depth == 0) {
+    ResetTextureStateChainLocked();
+  }
   {
     using namespace timeshift::telemetry;
     if (depth == 0) {
@@ -781,9 +864,11 @@ void CaptureBuffers(u32 command_buffer_va, u32 depth, BufferSet &buffers) {
   if (it == g_buffers.end() || !it->second)
     return;
   buffers.push_back({command_buffer_va, it->second});
-  for (const Op &op : it->second->ops) {
-    if (op.kind == OpKind::Run)
-      CaptureBuffers(op.command_buffer, depth + 1, buffers);
+  if (it->second->has_nested_run) {
+    for (const Op &op : it->second->ops) {
+      if (op.kind == OpKind::Run)
+        CaptureBuffers(op.command_buffer, depth + 1, buffers);
+    }
   }
 }
 
@@ -822,6 +907,7 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   } else {
     slot->ops.clear();
     slot->arena.clear();
+    slot->has_nested_run = false;
   }
   // BeginCommandBuffer marks the state the buffer does not inherit dirty.
   // (The shadow stays: a buffer's first op keeps every chunk anyway.)
@@ -925,8 +1011,10 @@ void RecordResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 d
 
 void RecordRun(u32 device_va, u32 command_buffer_va) {
   HostCommandBuffer *buffer = nullptr;
-  if (Op *op = NewOp(device_va, OpKind::Run, &buffer))
+  if (Op *op = NewOp(device_va, OpKind::Run, &buffer)) {
     op->command_buffer = command_buffer_va;
+    buffer->has_nested_run = true;
+  }
 }
 
 void FlushRecordedVertices(u32 device_va) {

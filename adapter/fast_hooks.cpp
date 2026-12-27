@@ -1,13 +1,19 @@
 // fast_hooks.cpp - Native ARM64/NEON HLE overrides for hot Xbox 360 CRT, D3D9 & NT Sync
 #include "perf_breakdown.h"
 #include "fast_sync.h"
+#include "jc2_lsfg.h"
 
+#include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ppc.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xthread.h>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <atomic>
 #include <bit>
@@ -22,6 +28,9 @@ extern bool g_perf_telemetry_on;
 
 namespace renut::gpu {
 void RefreshJc2ShadowMode();
+int Jc2ShadowMode();
+bool Jc2ShadowOffPrimed();
+bool Jc2SkipReflectionsOn();
 }  // namespace renut::gpu
 
 namespace {
@@ -64,8 +73,54 @@ REX_EXTERN(sub_82998650) {
   const uint32_t dst = ctx.r3.u32;
   const uint32_t src = ctx.r4.u32;
   const uint32_t size = ctx.r5.u32;
-  if (size > 0) {
-    std::memmove(base + dst, base + src, size);
+  if (size > 0u) {
+    uint8_t* d = base + dst;
+    const uint8_t* s = base + src;
+#if defined(__aarch64__)
+    if (size <= 64u) {
+      if (size < 16u) {
+        if (size >= 8u) {
+          uint64_t lo, hi;
+          std::memcpy(&lo, s, 8);
+          std::memcpy(&hi, s + size - 8u, 8);
+          std::memcpy(d, &lo, 8);
+          std::memcpy(d + size - 8u, &hi, 8);
+        } else if (size >= 4u) {
+          uint32_t lo, hi;
+          std::memcpy(&lo, s, 4);
+          std::memcpy(&hi, s + size - 4u, 4);
+          std::memcpy(d, &lo, 4);
+          std::memcpy(d + size - 4u, &hi, 4);
+        } else {
+          const uint8_t b0 = s[0];
+          const uint8_t bm = s[size >> 1];
+          const uint8_t b1 = s[size - 1u];
+          d[0] = b0;
+          d[size >> 1] = bm;
+          d[size - 1u] = b1;
+        }
+      } else {
+        uint8x16_t v0 = vld1q_u8(s);
+        uint8x16_t v1 = size > 32u ? vld1q_u8(s + 16) : v0;
+        uint8x16_t v2 = size > 48u ? vld1q_u8(s + 32) : v0;
+        uint8x16_t vlast = vld1q_u8(s + size - 16u);
+        vst1q_u8(d, v0);
+        if (size > 32u) vst1q_u8(d + 16, v1);
+        if (size > 48u) vst1q_u8(d + 32, v2);
+        vst1q_u8(d + size - 16u, vlast);
+      }
+    } else {
+      const uintptr_t dist =
+          (d >= s) ? static_cast<uintptr_t>(d - s) : static_cast<uintptr_t>(s - d);
+      if (dist >= size) {
+        std::memcpy(d, s, size);
+      } else {
+        std::memmove(d, s, size);
+      }
+    }
+#else
+    std::memmove(d, s, size);
+#endif
   }
   if (timeshift::telemetry::g_perf_telemetry_on) {
     ++t_fh_batch.memcpy_cnt;
@@ -80,8 +135,42 @@ REX_EXTERN(sub_82997CF0) {
   const uint32_t dst = ctx.r3.u32;
   const int val = static_cast<int>(ctx.r4.u32 & 0xFFu);
   const uint32_t size = ctx.r5.u32;
-  if (size > 0) {
-    std::memset(base + dst, val, size);
+  if (size > 0u) {
+    uint8_t* p = base + dst;
+#if defined(__aarch64__)
+    if (val == 0 && size >= 256u) {
+      static const bool has_dc_zva64 = []() {
+        uint64_t dczid = 0;
+        asm volatile("mrs %0, dczid_el0" : "=r"(dczid));
+        return (dczid & 0x10u) == 0u && (dczid & 0xFu) == 4u;
+      }();
+      if (has_dc_zva64) {
+        uint32_t rem = size;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t aligned = (addr + 63u) & ~uintptr_t(63u);
+        const uint32_t head = static_cast<uint32_t>(aligned - addr);
+        if (head) {
+          std::memset(p, 0, head);
+          p += head;
+          rem -= head;
+        }
+        while (rem >= 64u) {
+          asm volatile("dc zva, %0" : : "r"(p) : "memory");
+          p += 64u;
+          rem -= 64u;
+        }
+        if (rem) {
+          std::memset(p, 0, rem);
+        }
+      } else {
+        std::memset(p, 0, size);
+      }
+    } else {
+      std::memset(p, val, size);
+    }
+#else
+    std::memset(p, val, size);
+#endif
   }
   if (timeshift::telemetry::g_perf_telemetry_on) {
     ++t_fh_batch.memset_cnt;
@@ -147,6 +236,10 @@ REXCVAR_DECLARE(std::string, renut_fsr);
 REXCVAR_DECLARE(bool, renut_fxaa);
 REXCVAR_DECLARE(bool, renut_skip_shadows);
 REXCVAR_DECLARE(std::string, jc2_shadow_mode);
+REXCVAR_DECLARE(bool, jc2_skip_reflections);
+REXCVAR_DECLARE(bool, jc2_skip_postfx);
+REXCVAR_DECLARE(bool, jc2_fast_shadow_off);
+REXCVAR_DECLARE(bool, jc2_low_perf_mode);
 REXCVAR_DECLARE(int32_t, jc2_output_gamma_pct);
 REXCVAR_DECLARE(std::string, renut_anisotropic_filtering);
 REXCVAR_DECLARE(bool, renut_deko3d_zcull);
@@ -252,11 +345,16 @@ REX_EXTERN(sub_82C73258) {
         };
 
         int cur = timeshift::telemetry::g_menu_cursor.load(std::memory_order_relaxed);
+        constexpr int kMenuRowCount = 11;
+        if (cur >= kMenuRowCount) {
+          cur = 0;
+          timeshift::telemetry::g_menu_cursor.store(cur, std::memory_order_relaxed);
+        }
         if (step_dir(kBtnUp)) {
-          cur = (cur + 10) % 11;
+          cur = (cur + kMenuRowCount - 1) % kMenuRowCount;
           timeshift::telemetry::g_menu_cursor.store(cur, std::memory_order_relaxed);
         } else if (step_dir(kBtnDown)) {
-          cur = (cur + 1) % 11;
+          cur = (cur + 1) % kMenuRowCount;
           timeshift::telemetry::g_menu_cursor.store(cur, std::memory_order_relaxed);
         }
 
@@ -268,9 +366,63 @@ REX_EXTERN(sub_82C73258) {
           timeshift::telemetry::g_menu_open.store(false, std::memory_order_relaxed);
         } else if (delta != 0 || press_a) {
           const int dir = (delta != 0) ? delta : 1;
+          struct SavedPreset {
+            bool valid = false;
+            std::string res;
+            bool fxaa = false;
+            bool skip_shadows = false;
+            std::string shadow_mode;
+            bool skip_reflections = false;
+            bool fast_shadow_off = true;
+            std::string af;
+          };
+          static SavedPreset s_saved;
           switch (cur) {
-            case 0: REXCVAR_SET(renut_fps_overlay, !REXCVAR_GET(renut_fps_overlay)); break;
-            case 1: {
+            case 0: {
+              const bool next_low = !REXCVAR_GET(jc2_low_perf_mode);
+              if (next_low) {
+                s_saved.valid = true;
+                s_saved.res = REXCVAR_GET(renut_resolution);
+                s_saved.fxaa = REXCVAR_GET(renut_fxaa);
+                s_saved.skip_shadows = REXCVAR_GET(renut_skip_shadows);
+                s_saved.shadow_mode = REXCVAR_GET(jc2_shadow_mode);
+                s_saved.skip_reflections = REXCVAR_GET(jc2_skip_reflections);
+                s_saved.fast_shadow_off = REXCVAR_GET(jc2_fast_shadow_off);
+                s_saved.af = REXCVAR_GET(renut_anisotropic_filtering);
+                // Default to 360p in Low Perf Mode; leave FSR user-controlled and post-FX always ON.
+                REXCVAR_SET(renut_resolution, std::string("360p"));
+                REXCVAR_SET(renut_fxaa, false);
+                REXCVAR_SET(renut_skip_shadows, false);
+                REXCVAR_SET(jc2_shadow_mode, std::string("Off"));
+                REXCVAR_SET(jc2_skip_reflections, true);
+                REXCVAR_SET(jc2_fast_shadow_off, true);
+                REXCVAR_SET(renut_anisotropic_filtering, std::string("Game"));
+              } else if (s_saved.valid) {
+                REXCVAR_SET(renut_resolution, s_saved.res);
+                REXCVAR_SET(renut_fxaa, s_saved.fxaa);
+                REXCVAR_SET(renut_skip_shadows, s_saved.skip_shadows);
+                REXCVAR_SET(jc2_shadow_mode, s_saved.shadow_mode);
+                REXCVAR_SET(jc2_skip_reflections, s_saved.skip_reflections);
+                REXCVAR_SET(jc2_fast_shadow_off, s_saved.fast_shadow_off);
+                REXCVAR_SET(renut_anisotropic_filtering, s_saved.af);
+              } else {
+                REXCVAR_SET(renut_resolution, std::string("Auto"));
+                REXCVAR_SET(renut_fxaa, false);
+                REXCVAR_SET(renut_skip_shadows, false);
+                REXCVAR_SET(jc2_shadow_mode, std::string("Full"));
+                REXCVAR_SET(jc2_skip_reflections, false);
+                REXCVAR_SET(jc2_fast_shadow_off, true);
+                REXCVAR_SET(renut_anisotropic_filtering, std::string("4x"));
+              }
+              REXCVAR_SET(jc2_low_perf_mode, next_low);
+              renut::gpu::RefreshJc2ShadowMode();
+              break;
+            }
+            case 1:
+              jc2::lsfg::Toggle();
+              break;
+            case 2: REXCVAR_SET(renut_fps_overlay, !REXCVAR_GET(renut_fps_overlay)); break;
+            case 3: {
               static constexpr const char* kFpsCaps[] = {"30", "60", "Off"};
               const std::string cur_cap = REXCVAR_GET(renut_fps_cap);
               int idx = 0;
@@ -281,18 +433,18 @@ REX_EXTERN(sub_82C73258) {
               REXCVAR_SET(renut_fps_cap, std::string(kFpsCaps[idx]));
               break;
             }
-            case 2: {
-              static constexpr const char* kResModes[] = {"Auto", "720p", "540p"};
+            case 4: {
+              static constexpr const char* kResModes[] = {"Auto", "720p", "540p", "450p", "360p"};
               const std::string cur_res = REXCVAR_GET(renut_resolution);
-              int idx = (cur_res == "480p") ? 2 : 1;
-              for (int i = 0; i < 3; ++i) {
+              int idx = (cur_res == "480p") ? 2 : 0;
+              for (int i = 0; i < 5; ++i) {
                 if (cur_res == kResModes[i]) { idx = i; break; }
               }
-              idx = (idx + dir + 3) % 3;
+              idx = (idx + dir + 5) % 5;
               REXCVAR_SET(renut_resolution, std::string(kResModes[idx]));
               break;
             }
-            case 3: {
+            case 5: {
               static constexpr const char* kFsrModes[] = {"Off", "Low", "Med", "High", "EASU"};
               const std::string cur_fsr = REXCVAR_GET(renut_fsr);
               int idx = 2;
@@ -301,22 +453,6 @@ REX_EXTERN(sub_82C73258) {
               }
               idx = (idx + dir + 5) % 5;
               REXCVAR_SET(renut_fsr, std::string(kFsrModes[idx]));
-              break;
-            }
-            case 4: REXCVAR_SET(renut_fxaa, !REXCVAR_GET(renut_fxaa)); break;
-            case 5: {
-              static constexpr const char* kShModes[] = {"Full", "Half", "Off"};
-              const std::string cur_sh = REXCVAR_GET(jc2_shadow_mode);
-              int idx = REXCVAR_GET(renut_skip_shadows) ? 2 : 0;
-              if (!REXCVAR_GET(renut_skip_shadows)) {
-                for (int i = 0; i < 3; ++i) {
-                  if (cur_sh == kShModes[i]) { idx = i; break; }
-                }
-              }
-              idx = (idx + dir + 3) % 3;
-              REXCVAR_SET(renut_skip_shadows, false);
-              REXCVAR_SET(jc2_shadow_mode, std::string(kShModes[idx]));
-              renut::gpu::RefreshJc2ShadowMode();
               break;
             }
             case 6: {
@@ -330,22 +466,16 @@ REX_EXTERN(sub_82C73258) {
               REXCVAR_SET(jc2_output_gamma_pct, kGammas[idx]);
               break;
             }
-            case 7: {
-              static constexpr const char* kAfModes[] = {"Game", "2x", "4x", "8x"};
-              const std::string cur_af = REXCVAR_GET(renut_anisotropic_filtering);
-              int idx = 1;
-              for (int i = 0; i < 4; ++i) {
-                if (cur_af == kAfModes[i]) { idx = i; break; }
-              }
-              idx = (idx + dir + 4) % 4;
-              REXCVAR_SET(renut_anisotropic_filtering, std::string(kAfModes[idx]));
-              break;
-            }
-            case 8: REXCVAR_SET(renut_deko3d_zcull, !REXCVAR_GET(renut_deko3d_zcull)); break;
-            case 9: REXCVAR_SET(renut_deko3d_depth_compression, !REXCVAR_GET(renut_deko3d_depth_compression)); break;
-            case 10:
+            case 7: REXCVAR_SET(renut_deko3d_zcull, !REXCVAR_GET(renut_deko3d_zcull)); break;
+            case 8: REXCVAR_SET(renut_deko3d_depth_compression, !REXCVAR_GET(renut_deko3d_depth_compression)); break;
+            case 9:
               rex::cvar::SaveConfig("sdmc:/switch/jc2/jc2.toml");
               timeshift::telemetry::g_menu_saved_until_ms.store(now_ms + 1500ull,
+                                                               std::memory_order_relaxed);
+              break;
+            case 10:
+              timeshift::telemetry::g_dump_frame_req.store(2u, std::memory_order_release);
+              timeshift::telemetry::g_menu_dump_until_ms.store(now_ms + 1500ull,
                                                                std::memory_order_relaxed);
               break;
           }
@@ -422,10 +552,115 @@ REX_EXTERN(sub_8233CFA0) {
   }
 }
 
+// Avalanche Engine RenderView::Render (sub_82897320):
+// When Shadows = Off and clean 1.0 shadow export texture is primed, skip 1024x1024 depth-only
+// shadow cascade passes on the guest CPU + worker pool before draw submission.
+REX_EXTERN(__imp__sub_82897320);
+REX_EXTERN(sub_82897320) {
+  const uint32_t pass_obj = ctx.r3.u32;
+  if (pass_obj >= 0x10000u && pass_obj < 0xDFFF0000u &&
+      renut::gpu::Jc2ShadowMode() == 2 && renut::gpu::Jc2ShadowOffPrimed()) {
+    auto read_be32 = [&](uint32_t addr) -> uint32_t {
+      uint32_t v = 0u;
+      std::memcpy(&v, base + addr, sizeof(v));
+      return __builtin_bswap32(v);
+    };
+    const uint32_t pd = read_be32(pass_obj + 3300u);
+    if (pd >= 0x10000u && pd < 0xDFFF0000u) {
+      const uint32_t depth_wrap = read_be32(pd + 4u);
+      const uint32_t rt0 = read_be32(pd + 8u);
+      const uint32_t rt1 = read_be32(pd + 12u);
+      const uint32_t rt2 = read_be32(pd + 16u);
+      const uint32_t rt3 = read_be32(pd + 20u);
+      if (depth_wrap >= 0x10000u && depth_wrap < 0xDFFF0000u && (rt0 | rt1 | rt2 | rt3) == 0u) {
+        const uint32_t depth_surf = read_be32(depth_wrap + 4u);
+        if (depth_surf >= 0x10000u && depth_surf < 0xDFFF0000u) {
+          const uint32_t size_word = read_be32(depth_surf + 0x24u);
+          const uint32_t fmt_word = read_be32(depth_surf + 0x28u);
+          const uint32_t w = ((size_word >> 18) & 0x3FFFu) + 1u;
+          const uint32_t h = ((size_word >> 3) & 0x7FFFu) + 1u;
+          const uint32_t d3dfmt = fmt_word & 0x3Fu;
+          if (w == 1024u && h == 1024u && (d3dfmt == 22u || d3dfmt == 23u)) {
+            static uint32_t s_logged = 0;
+            if (s_logged < 3u) {
+              ++s_logged;
+              REXLOG_INFO("[shadow-cpu-skip] skipping 1024x1024 shadow pass obj=0x{:08X} pd=0x{:08X} depth=0x{:08X}",
+                          pass_obj, pd, depth_surf);
+            }
+            return;
+          }
+        }
+      }
+    }
+    static uint32_t s_diag_miss = 0;
+    if (s_diag_miss < 12u) {
+      ++s_diag_miss;
+      const uint32_t dw = pd >= 0x10000u && pd < 0xDFFF0000u ? read_be32(pd + 4u) : 0u;
+      const uint32_t r0 = pd >= 0x10000u && pd < 0xDFFF0000u ? read_be32(pd + 8u) : 0u;
+      REXLOG_INFO("[shadow-cpu-diag] obj=0x{:08X} pd=0x{:08X} dw=0x{:08X} r0=0x{:08X}",
+                  pass_obj, pd, dw, r0);
+    }
+  }
+  __imp__sub_82897320(ctx, base);
+}
+
+// Avalanche Engine Water/World Reflection View (sub_8284E748):
+// Mirrors the game's built-in skip branch (loc_8284E808) when jc2_skip_reflections is enabled,
+// skipping both the 320x256 reflection scene pass (60 draws) and its 9-mip downsample chain.
+REX_EXTERN(__imp__sub_8284E748);
+REX_EXTERN(sub_8284E748) {
+  const uint32_t pass_obj = ctx.r3.u32;
+  if (renut::gpu::Jc2SkipReflectionsOn() && pass_obj >= 0x10000u && pass_obj < 0xDFFF0000u) {
+    uint32_t w = 0u;
+    std::memcpy(&w, base + 0x8200116Cu, sizeof(w));
+    std::memcpy(base + pass_obj + 6704u, &w, sizeof(w));
+    static uint32_t s_logged = 0;
+    if (s_logged < 3u) {
+      ++s_logged;
+      REXLOG_INFO("[refl-cpu-skip] skipped 320x256 reflection + 9-mip pass obj=0x{:08X}", pass_obj);
+    }
+    return;
+  }
+  __imp__sub_8284E748(ctx, base);
+}
+
+#if defined(__SWITCH__)
+inline std::atomic<uint32_t> g_wk_prio_boosted{0};
+
+inline void MaybeBoostWorkerPriority() {
+  static thread_local bool t_checked = false;
+  if (t_checked || timeshift::telemetry::t_is_game_thread) {
+    return;
+  }
+  t_checked = true;
+  if (!rex::system::XThread::IsInThread()) {
+    return;
+  }
+  svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x7);
+  s32 prio = 0;
+  if (R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) && prio == 0x3B) {
+    if (R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, 0x26))) {
+      g_wk_prio_boosted.fetch_add(1u, std::memory_order_relaxed);
+    }
+  }
+}
+#endif
+
 // ReleaseSemaphore(handle, count, prev_count)
 REX_EXTERN(sub_82C73140) {
   using namespace timeshift::telemetry;
   if (!g_perf_telemetry_on) {
+#if defined(__SWITCH__)
+    MaybeBoostWorkerPriority();
+    if (jc2::fast_sync::IsFastHandle(ctx.r3.u32)) {
+      const uint32_t status =
+          jc2::fast_sync::ReleaseSemaphoreFast(base, ctx.r3.u32, ctx.r4.s32, ctx.r5.u32);
+      if (status == jc2::fast_sync::kStatusSuccess) {
+        ctx.r3.s64 = 1;
+        return;
+      }
+    }
+#endif
     __imp__sub_82C73140(ctx, base);
     return;
   }
@@ -444,6 +679,33 @@ REX_EXTERN(sub_82C73140) {
 REX_EXTERN(sub_82C73178) {
   using namespace timeshift::telemetry;
   if (!g_perf_telemetry_on) {
+#if defined(__SWITCH__)
+    MaybeBoostWorkerPriority();
+    const uint32_t count = ctx.r3.u32;
+    const uint32_t handles_ptr = ctx.r4.u32;
+    if (count > 0u && count <= 64u && handles_ptr != 0u) {
+      uint32_t handles[64];
+      bool all_fast = true;
+      for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t be_h = 0u;
+        std::memcpy(&be_h, base + handles_ptr + i * 4u, sizeof(be_h));
+        const uint32_t h = __builtin_bswap32(be_h);
+        handles[i] = h;
+        if (!jc2::fast_sync::IsFastHandle(h)) {
+          all_fast = false;
+          break;
+        }
+      }
+      if (all_fast) {
+        const uint32_t status =
+            jc2::fast_sync::WaitMultipleMsFast(count, handles, ctx.r5.u32, ctx.r6.u32);
+        if (status < 0x80000000u) {
+          ctx.r3.s64 = static_cast<int32_t>(status);
+          return;
+        }
+      }
+    }
+#endif
     __imp__sub_82C73178(ctx, base);
     return;
   }
@@ -475,6 +737,16 @@ REX_EXTERN(sub_82C73178) {
 REX_EXTERN(sub_821B7BD0) {
   using namespace timeshift::telemetry;
   if (!g_perf_telemetry_on) {
+#if defined(__SWITCH__)
+    MaybeBoostWorkerPriority();
+    if (jc2::fast_sync::IsFastHandle(ctx.r3.u32)) {
+      const uint32_t status = jc2::fast_sync::WaitSingleMsFast(ctx.r3.u32, ctx.r4.u32);
+      if (status < 0x80000000u) {
+        ctx.r3.s64 = static_cast<int32_t>(status);
+        return;
+      }
+    }
+#endif
     __imp__sub_821B7BD0(ctx, base);
     return;
   }
@@ -502,6 +774,20 @@ REX_EXTERN(sub_821B7BD0) {
 REX_EXTERN(sub_82C71BE0) {
   using namespace timeshift::telemetry;
   if (!g_perf_telemetry_on) {
+#if defined(__SWITCH__)
+    if (ctx.r3.u32 != 0u && REXCVAR_GET(clock_no_scaling)) {
+      // armGetSystemTick() runs at armGetSystemTickFreq() (19.2 MHz on Switch),
+      // NOT Clock::QueryHostTickFrequency() (1 GHz nanoseconds used by guest_tick_ratio()).
+      static const uint64_t guest_freq = rex::chrono::Clock::guest_tick_frequency();
+      static const uint64_t host_freq = armGetSystemTickFreq();
+      const uint64_t guest_ticks = static_cast<uint64_t>(
+          (static_cast<unsigned __int128>(armGetSystemTick()) * guest_freq) / host_freq);
+      const uint64_t be_ticks = __builtin_bswap64(guest_ticks);
+      std::memcpy(base + ctx.r3.u32, &be_ticks, sizeof(be_ticks));
+      ctx.r3.s64 = 1;
+      return;
+    }
+#endif
     __imp__sub_82C71BE0(ctx, base);
     return;
   }
@@ -595,24 +881,6 @@ inline std::atomic<uint64_t> g_fast_rs_gt_mtx_ticks{0};
 inline std::atomic<uint64_t> g_fast_rs_gt_wake_ticks{0};
 inline std::atomic<uint64_t> g_fast_rs_gt_multi_ticks{0};
 inline std::atomic<int32_t> g_gt_prio{-1};
-inline std::atomic<uint32_t> g_wk_prio_boosted{0};
-
-inline void MaybeBoostWorkerPriority() {
-  static thread_local bool t_checked = false;
-  if (t_checked || timeshift::telemetry::t_is_game_thread) {
-    return;
-  }
-  t_checked = true;
-  if (!rex::system::XThread::IsInThread()) {
-    return;
-  }
-  s32 prio = 0;
-  if (R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) && prio == 0x3B) {
-    if (R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, 0x26))) {
-      g_wk_prio_boosted.fetch_add(1u, std::memory_order_relaxed);
-    }
-  }
-}
 
 void __wrap___imp__NtReleaseSemaphore(PPCContext& ctx, uint8_t* base) {
   MaybeBoostWorkerPriority();
@@ -774,13 +1042,19 @@ void __wrap___imp__NtWaitForMultipleObjectsEx(PPCContext& ctx, uint8_t* base) {
           }
         }
         if (all_krnl_ok) {
+          bool acquired_all_fast = true;
           for (uint32_t i = 0u; i < count; ++i) {
             if (jc2::fast_sync::IsFastHandle(handles[i])) {
-              jc2::fast_sync::TryAcquireFastZero(handles[i]);
+              if (jc2::fast_sync::TryAcquireFastZero(handles[i]) != jc2::fast_sync::kStatusSuccess) {
+                acquired_all_fast = false;
+                break;
+              }
             }
           }
-          ctx.r3.u64 = jc2::fast_sync::kStatusSuccess;
-          return;
+          if (acquired_all_fast) {
+            ctx.r3.u64 = jc2::fast_sync::kStatusSuccess;
+            return;
+          }
         }
       }
     }

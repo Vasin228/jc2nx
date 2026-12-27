@@ -1,6 +1,9 @@
 log_level = "info"
 clock_no_scaling = true
-renut_resolution = "720p"
+renut_resolution = "540p"
+jc2_shadow_mode = "Off"
+renut_anisotropic_filtering = "Game"
+renut_fsr = "Off"
 sa2_renut_setter_marks = true
 sa2_renut_setter_marks_check = false
 sa2_renut_lockfree_queue = true

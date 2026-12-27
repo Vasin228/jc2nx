@@ -20,6 +20,8 @@
 #endif
 
 #include "jc2_init.h"
+#include "../adapter/jc2_lsfg.h"
+#include "../adapter/jc2_pgo.h"
 #include "../adapter/live_diag.h"
 #include "renut_engine/gpu/overlay/app_integration.h"
 #include "renut_engine/gpu/backend/video.h"
@@ -197,7 +199,9 @@ class Jc2SwitchApp : public rex::ReXApp {
     ApplyBootLogLevels();
     renut::gpu::ConfigureRuntime(config);
     timeshift::renderer::SetCoordinatedBackendActive(true);
-    REXLOG_INFO("[jc2] Build p044-zprepass-bias-fix (deko3d / ReNut)");
+    jc2::pgo::Start();
+    jc2::lsfg::Init("sdmc:/switch/jc2");
+    REXLOG_INFO("[jc2] Build p058-lsfg (deko3d / ReNut)");
     Jc2FlushRamLogToDisk();
   }
 
@@ -248,6 +252,8 @@ class Jc2SwitchApp : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+    jc2::lsfg::Shutdown();
+    jc2::pgo::Stop();
     renut::gpu::ShutdownRenderer();
     REXLOG_INFO("[jc2] Jc2SwitchApp shutting down");
     rex::FlushLogging();

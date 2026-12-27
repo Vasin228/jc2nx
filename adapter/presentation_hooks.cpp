@@ -122,6 +122,7 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
   if (!timeshift::telemetry::t_is_game_thread) {
     timeshift::telemetry::t_is_game_thread = true;
 #if defined(__SWITCH__)
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, 0x7);
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x25);
 #endif
   }
@@ -205,11 +206,13 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     timeshift::telemetry::g_prof_gt_swap_pre_ticks.fetch_add(
         timeshift::telemetry::NowTicks() - swap_pre_t0, std::memory_order_relaxed);
 
-    if (swap_count_val > Word(dev_span, kPresentRetiredCount) + kMaxFramesInFlight) {
+    if (static_cast<int32_t>(swap_count_val - Word(dev_span, kPresentRetiredCount)) >
+        static_cast<int32_t>(kMaxFramesInFlight)) {
       jc2::diag::g_live_diag.swap_stage.store(2, std::memory_order_release);
       timeshift::telemetry::FenceWaitScope wait_scope;
       const uint64_t sw_t0 = timeshift::telemetry::NowTicks();
-      while (swap_count_val > Word(dev_span, kPresentRetiredCount) + kMaxFramesInFlight) {
+      while (static_cast<int32_t>(swap_count_val - Word(dev_span, kPresentRetiredCount)) >
+             static_cast<int32_t>(kMaxFramesInFlight)) {
         if (!renut::gpu::render_thread::WaitForFenceProgress(std::chrono::milliseconds(2))) {
           break;
         }

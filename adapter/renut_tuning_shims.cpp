@@ -2,7 +2,10 @@
 #include "renut_engine/gpu/banjo_renut_record.h"
 #include "renut_engine/gpu/banjo_renut_checks.h"
 #include "renut_engine/gpu/backend/queued.h"
+#include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/guest/widescreen.h"
+#include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/textures.h"
 #include "perf_breakdown.h"
 
 #include <rex/cvar.h>
@@ -27,6 +30,9 @@
 #include <pthread.h>
 #include <switch.h>
 #endif
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 // Neutral CVAR definitions required by renut_engine core / overlay_drawer.
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_gpu_shaders, false, "JC2/Renderer",
@@ -41,6 +47,14 @@ REXCVAR_DEFINE_BOOL(renut_skip_shadows, false, "JC2/Renderer",
                     "Skip depth-only shadow passes");
 REXCVAR_DEFINE_STRING(jc2_shadow_mode, "Full", "JC2/Renderer",
                       "Shadow map update mode: Full, Half, Off");
+REXCVAR_DEFINE_BOOL(jc2_skip_reflections, true, "JC2/Renderer",
+                    "Skip 320x256 water/world reflection pass and mipgen");
+REXCVAR_DEFINE_BOOL(jc2_skip_postfx, false, "JC2/Renderer",
+                    "Skip heavy 640x360 blur and 720p edge-AA post-FX passes");
+REXCVAR_DEFINE_BOOL(jc2_fast_shadow_off, true, "JC2/Renderer",
+                    "Bypass 4-tap PCF shadow texture reads when Shadows=Off");
+REXCVAR_DEFINE_BOOL(jc2_low_perf_mode, false, "JC2/Renderer",
+                    "Bundle non-post-FX FPS optimizations (Shadows Off, Fast Shadow Off, Skip Reflections, Auto Res, FSR/FXAA Off, Game AF)");
 REXCVAR_DEFINE_INT32(renut_far_plane_m, 0, "JC2/Renderer",
                      "Far plane override (0 = default)");
 REXCVAR_DEFINE_STRING(renut_force_level, "", "JC2/Renderer",
@@ -67,7 +81,7 @@ REXCVAR_DEFINE_BOOL(jc2_depth_only, true, "JC2/Renderer",
                     "Enable depth-only pass optimization");
 REXCVAR_DEFINE_BOOL(jc2_diag_draw_counts, false, "JC2/Renderer",
                     "Enable per-draw gamma_rt/gamma_tex/draw_kind diagnostic counting");
-REXCVAR_DEFINE_BOOL(jc2_perf_telemetry, true, "JC2/Perf",
+REXCVAR_DEFINE_BOOL(jc2_perf_telemetry, false, "JC2/Perf",
                     "Enable per-draw and per-op CPU perf timing");
 REXCVAR_DEFINE_BOOL(jc2_verbose_log, false, "JC2/Diag",
                     "Enable periodic hot-path diagnostic logs");
@@ -78,7 +92,7 @@ extern "C" const bool g_banjo_store_cards = false;
 extern "C" unsigned char g_rex_atomic_legacy_barrier = 0;
 
 namespace timeshift::telemetry {
-bool g_perf_telemetry_on = true;
+bool g_perf_telemetry_on = false;
 bool g_verbose_log_on = false;
 }
 
@@ -142,7 +156,44 @@ void LatchTuning() {
 }
 
 uint64_t PmullHash(const void* data, size_t size, uint64_t seed) {
+#if defined(__ARM_FEATURE_CRC32)
+  const auto* p = static_cast<const uint8_t*>(data);
+  uint32_t c0 = static_cast<uint32_t>(seed);
+  uint32_t c1 = static_cast<uint32_t>(seed >> 32) ^ static_cast<uint32_t>(size);
+  while (size >= 16) {
+    uint64_t a, b;
+    std::memcpy(&a, p, 8);
+    std::memcpy(&b, p + 8, 8);
+    c0 = __crc32cd(c0, a);
+    c1 = __crc32cd(c1, b);
+    p += 16;
+    size -= 16;
+  }
+  if (size >= 8) {
+    uint64_t a;
+    std::memcpy(&a, p, 8);
+    c0 = __crc32cd(c0, a);
+    p += 8;
+    size -= 8;
+  }
+  if (size >= 4) {
+    uint32_t a;
+    std::memcpy(&a, p, 4);
+    c1 = __crc32cw(c1, a);
+    p += 4;
+    size -= 4;
+  }
+  while (size--) {
+    c0 = __crc32cb(c0, *p++);
+  }
+  uint64_t h = (static_cast<uint64_t>(c1) << 32) | c0;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return h;
+#else
   return XXH3_64bits_withSeed(data, size, seed);
+#endif
 }
 
 std::filesystem::path NextToExecutable(const std::string& path) {
@@ -281,6 +332,15 @@ void ResolveTraceFrameStart() {
   static uint32_t s_frame = 0;
   const int32_t target = REXCVAR_GET(jc2_trace_frame_n);
   const uint32_t cur = ++s_frame;
+  uint32_t rem = timeshift::telemetry::g_dump_frame_req.load(std::memory_order_acquire);
+  if (rem > 0u) {
+    timeshift::telemetry::g_dump_frame_req.store(rem - 1u, std::memory_order_release);
+    timeshift::telemetry::g_dump_frame_active.store(true, std::memory_order_release);
+    // Enable [trace] texture/resolve logging on the first of the 2 dumped frames.
+    g_trace_frame.store(rem >= 2u, std::memory_order_relaxed);
+    return;
+  }
+  timeshift::telemetry::g_dump_frame_active.store(false, std::memory_order_release);
   g_trace_frame.store(target > 0 && cur == static_cast<uint32_t>(target),
                       std::memory_order_relaxed);
 }
@@ -351,21 +411,63 @@ float Jc2OutputGamma() {
   return (pct > 10 && pct <= 300 && pct != 100) ? float(pct) * 0.01f : 0.0f;
 }
 static std::atomic<int> g_jc2_shadow_mode{0};
+static std::atomic<uint32_t> g_jc2_shadow_off_gen{1};
+static std::atomic<uint32_t> g_jc2_shadow_off_primed_gen{0};
+static std::atomic<bool> g_jc2_skip_reflections{true};
+static std::atomic<bool> g_jc2_skip_postfx{false};
+static std::atomic<bool> g_jc2_fast_shadow_off{true};
+
+void ResetJc2ShadowOffPrimed() {
+  g_jc2_shadow_off_gen.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+uint32_t Jc2ShadowOffGen() {
+  return g_jc2_shadow_off_gen.load(std::memory_order_acquire);
+}
+
+bool Jc2ShadowOffPrimed() {
+  return g_jc2_shadow_off_primed_gen.load(std::memory_order_acquire) ==
+         g_jc2_shadow_off_gen.load(std::memory_order_acquire);
+}
+
+void MarkJc2ShadowOffPrimed(uint32_t gen) {
+  if (gen == g_jc2_shadow_off_gen.load(std::memory_order_acquire)) {
+    g_jc2_shadow_off_primed_gen.store(gen, std::memory_order_release);
+  }
+}
 
 void RefreshJc2ShadowMode() {
-  if (REXCVAR_GET(renut_skip_shadows)) {
-    g_jc2_shadow_mode.store(2, std::memory_order_relaxed);
-    return;
-  }
-  const std::string mode = REXCVAR_GET(jc2_shadow_mode);
   int val = 0;
-  if (mode == "Off") val = 2;
-  else if (mode == "Half") val = 1;
-  g_jc2_shadow_mode.store(val, std::memory_order_relaxed);
+  if (REXCVAR_GET(renut_skip_shadows)) {
+    val = 2;
+  } else {
+    const std::string mode = REXCVAR_GET(jc2_shadow_mode);
+    if (mode == "Off") val = 2;
+    else if (mode == "Half") val = 1;
+  }
+  const int prev = g_jc2_shadow_mode.exchange(val, std::memory_order_relaxed);
+  if (prev != val || val != 2) {
+    ResetJc2ShadowOffPrimed();
+  }
+  g_jc2_skip_reflections.store(REXCVAR_GET(jc2_skip_reflections), std::memory_order_relaxed);
+  g_jc2_skip_postfx.store(false, std::memory_order_relaxed);
+  g_jc2_fast_shadow_off.store(REXCVAR_GET(jc2_fast_shadow_off), std::memory_order_relaxed);
 }
 
 int Jc2ShadowMode() {
   return g_jc2_shadow_mode.load(std::memory_order_relaxed);
+}
+
+bool Jc2SkipReflectionsOn() {
+  return g_jc2_skip_reflections.load(std::memory_order_relaxed);
+}
+
+bool Jc2SkipPostFxOn() {
+  return g_jc2_skip_postfx.load(std::memory_order_relaxed);
+}
+
+bool Jc2FastShadowOffOn() {
+  return g_jc2_fast_shadow_off.load(std::memory_order_relaxed);
 }
 }  // namespace renut::gpu
 

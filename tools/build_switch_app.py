@@ -15,7 +15,12 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD_ROOT = Path(os.environ.get('JC2_BUILD_ROOT', '').strip() or str(ROOT / 'build'))
+_default_build_root = (
+    (Path.home() / '.cache' / 'jc2-nx-build')
+    if os.name == 'posix' and str(ROOT).startswith('/mnt/')
+    else (ROOT / 'build')
+)
+BUILD_ROOT = Path(os.environ.get('JC2_BUILD_ROOT', '').strip() or str(_default_build_root))
 BUILD_CORE = BUILD_ROOT / 'core-switch'
 BUILD_APP = BUILD_ROOT / 'app-switch'
 BUILD_OBJ = BUILD_APP / 'obj'
@@ -33,9 +38,12 @@ DEFAULT_ICON = DEVKITPRO / 'libnx/default_icon.jpg'
 APP_NACP = BUILD_APP / 'jc2.nacp'
 NRO_TITLE = 'Just Cause 2'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p031-corefix')[:15]
+NRO_VERSION = os.environ.get('JC2_NRO_VERSION', 'p058-lsfg')[:15]
 GUEST_OPT = os.environ.get('JC2_GUEST_OPT', '-O3')
-MAX_WORKERS = int(os.environ.get('JC2_JOBS', '8'))
+MAX_WORKERS = int(os.environ.get('JC2_JOBS', str(os.cpu_count() or 8)))
+DEBUG_INFO = os.environ.get('JC2_DEBUG_INFO', '0') == '1'
+NINJA_BIN = shutil.which('ninja')
+CCACHE_BIN = shutil.which('ccache')
 
 REQUIRED_JC2_HOOKS = {
     # Lifecycle / ring
@@ -57,9 +65,12 @@ REQUIRED_JC2_HOOKS = {
     'sub_82998650', 'sub_82997CF0', 'sub_821C4780', 'sub_821C4858',
     'sub_82C73258', 'sub_82C73268', 'sub_829AF250', 'sub_8233CFA0',
     # Stage 2 D3D9 state setters + marks
+    'sub_821BA040',
     'sub_821C4E50', 'sub_821BF328', 'sub_821BF208', 'sub_821C2838',
     'sub_821C4A78', 'sub_821C4C80', 'sub_821BF730', 'sub_821BFA38',
     'sub_821C00F0', 'sub_821BFAC8', 'sub_821BFE18', 'sub_821BDB10', 'sub_821BD570',
+    # RenderView pass & reflection dispatchers
+    'sub_82897320', 'sub_8284E748',
 }
 
 
@@ -104,21 +115,52 @@ def resolve_paths():
     return sdk_dir, sdk_out, renut_up, gen_inc, app_src, extra_objs
 
 
-def build_core_and_adapters(sdk_dir: Path, renut_up: Path, force: bool):
+def build_core_and_adapters(sdk_dir: Path, renut_up: Path, force: bool, pgo: str = 'off', pgo_dir: str = ''):
     BUILD_CORE.mkdir(parents=True, exist_ok=True)
     cache = BUILD_CORE / 'CMakeCache.txt'
-    if force or not cache.exists():
+    want_gen = 'Ninja' if NINJA_BIN else 'Unix Makefiles'
+    need_cfg = force or not cache.exists()
+    if not need_cfg:
+        txt = cache.read_text(encoding='utf-8', errors='ignore')
+        m_gen = re.search(r'^CMAKE_GENERATOR:INTERNAL=(.+)$', txt, re.M)
+        m_pgo = re.search(r'^JC2_PGO:STRING=(.+)$', txt, re.M)
+        m_pgodir = re.search(r'^JC2_PGO_DIR:PATH=(.*)$', txt, re.M)
+        cur_pgo = m_pgo.group(1).strip() if m_pgo else 'off'
+        cur_pgodir = m_pgodir.group(1).strip() if m_pgodir else ''
+        if (not m_gen or m_gen.group(1).strip() != want_gen or
+                cur_pgo != pgo or (pgo == 'use' and cur_pgodir != pgo_dir)):
+            print(f'CMake config changed (gen={want_gen}, pgo={pgo}) -> reconfiguring...', flush=True)
+            shutil.rmtree(BUILD_CORE / 'CMakeFiles', ignore_errors=True)
+            cache.unlink(missing_ok=True)
+            need_cfg = True
+    use_ccache = bool(CCACHE_BIN) and pgo == 'off'
+    if need_cfg:
         cfg_cmd = [
             'cmake',
+            '-G', want_gen,
             '-S', str(ROOT / 'integration'),
             '-B', str(BUILD_CORE),
             f'-DCMAKE_TOOLCHAIN_FILE={DEVKITPRO}/cmake/Switch.cmake',
             '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
             f'-DRENUT_UPSTREAM_DIR={renut_up}',
             f'-DREXGLUE_SDK_DIR={sdk_dir}',
             f'-DREXGLUE_SDK_THIRDPARTY={sdk_dir}/thirdparty',
+            f'-DJC2_PGO={pgo}',
         ]
-        print('Configuring ReNut/deko3d integration via CMake...', flush=True)
+        if pgo_dir:
+            cfg_cmd.append(f'-DJC2_PGO_DIR={pgo_dir}')
+        if use_ccache:
+            cfg_cmd.extend([
+                f'-DCMAKE_C_COMPILER_LAUNCHER={CCACHE_BIN}',
+                f'-DCMAKE_CXX_COMPILER_LAUNCHER={CCACHE_BIN}',
+            ])
+        if not DEBUG_INFO:
+            cfg_cmd.extend([
+                '-DCMAKE_C_FLAGS_RELEASE=-O2 -g0 -DNDEBUG',
+                '-DCMAKE_CXX_FLAGS_RELEASE=-O2 -g0 -DNDEBUG',
+            ])
+        print(f'Configuring ReNut/deko3d integration ({want_gen}, pgo={pgo}, ccache={use_ccache}, debug={DEBUG_INFO}, build={BUILD_ROOT})...', flush=True)
         res = subprocess.run(cfg_cmd, capture_output=True, text=True)
         if res.returncode != 0:
             print(res.stdout, file=sys.stderr)
@@ -128,7 +170,7 @@ def build_core_and_adapters(sdk_dir: Path, renut_up: Path, force: bool):
     targets = [
         'plume', 'plume_uam_local',
         'jc2_renut_zstd', 'jc2_renut_smolv', 'jc2_renut_xxhash',
-        'jc2_renut_core', 'jc2_renut_tuning', 'jc2_renut_resource_hooks',
+        'jc2_renut_core', 'jc2_renut_tuning', 'jc2_renut_pgo', 'jc2_lsfg', 'jc2_renut_resource_hooks',
         'jc2_renut_device_calls', 'jc2_renut_draw_hooks', 'jc2_renut_tiling',
         'jc2_renut_sources', 'jc2_renut_lifecycle', 'jc2_renut_sdk_tiling',
         'jc2_renut_fence_query', 'jc2_renut_fence_wait', 'jc2_renut_device_cleanup',
@@ -150,6 +192,8 @@ def collect_cmake_objects() -> list[Path]:
     cmake_targets = [
         ('jc2_renut_core', 27),
         ('jc2_renut_tuning', 1),
+        ('jc2_renut_pgo', 1),
+        ('jc2_lsfg', 4),
         ('jc2_renut_resource_hooks', 4),
         ('jc2_renut_device_calls', 2),
         ('jc2_renut_draw_hooks', 3),
@@ -269,7 +313,7 @@ def compile_job(common_flags: list[str], src: Path, obj: Path, extra_flags: list
     obj.parent.mkdir(parents=True, exist_ok=True)
     if not force and obj.exists() and obj.stat().st_mtime >= src.stat().st_mtime:
         return True, f'skip:{obj.name}'
-    cmd = [*common_flags, *extra_flags, '-c', str(src), '-o', str(obj)]
+    cmd = ([CCACHE_BIN] if CCACHE_BIN else []) + [*common_flags, *extra_flags, '-c', str(src), '-o', str(obj)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 or not obj.exists():
         return False, f'FAIL {src}:\n{res.stdout}\n{res.stderr}'
@@ -377,7 +421,7 @@ def audit_elf(elf_path: Path, map_path: Path):
           f'0 foreign hooks, {def_syms} default funcs, {pe_syms} pathengine funcs')
 
 
-def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path]):
+def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path], pgo: str = 'off'):
     for p in objects:
         b = p.read_bytes()
         if b[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', b, 18)[0] != 183:
@@ -407,6 +451,8 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
         str(BUILD_CORE / 'libjc2_renut_zstd.a'),
         str(BUILD_CORE / 'libjc2_renut_smolv.a'),
         str(BUILD_CORE / 'libjc2_renut_xxhash.a'),
+        str(BUILD_ROOT / 'lsfg-libs/liblsfg_deko3d.a'),
+        str(BUILD_ROOT / 'lsfg-libs/libspirv_cross.a'),
         str(sdk_out / 'librexruntimerd.a'),
         str(sdk_out / 'librexui_vk.a'),
         str(sdk_out / 'libaes128rd.a'),
@@ -424,6 +470,7 @@ def link_and_package(sdk_out: Path, extra_objs: list[Path], objects: list[Path])
         '-lz',
         '-lnx',
         '-lm',
+        *(['-lgcov'] if pgo == 'generate' else []),
         '-Wl,--end-group',
         '-o', str(elf_path),
     ]
@@ -485,16 +532,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--smoke', action='store_true')
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--pgo', choices=('off', 'generate', 'use'), default='off')
+    ap.add_argument('--pgo-dir', default='')
     args = ap.parse_args()
 
     verify_switch_pch_headers()
     sdk_dir, sdk_out, renut_up, gen_inc, app_src, extra_objs = resolve_paths()
-    build_core_and_adapters(sdk_dir, renut_up, args.force)
+    build_core_and_adapters(sdk_dir, renut_up, args.force, pgo=args.pgo, pgo_dir=args.pgo_dir)
 
     common_flags = build_common_flags(sdk_dir, renut_up, gen_inc)
     BUILD_APP.mkdir(parents=True, exist_ok=True)
     jobs = collect_compile_jobs(args.smoke, app_src)
-    print(f'JC2 Switch compile: {len(jobs)} units (opt={GUEST_OPT}, workers={MAX_WORKERS}, smoke={args.smoke})')
+    print(f'JC2 Switch compile: {len(jobs)} units (opt={GUEST_OPT}, workers={MAX_WORKERS}, '
+          f'ccache={bool(CCACHE_BIN)}, pgo={args.pgo}, build={BUILD_ROOT}, smoke={args.smoke})')
     run_compile(common_flags, jobs, args.force)
     if args.smoke:
         print('Smoke compile PASSED.')
@@ -502,7 +552,7 @@ def main():
 
     cmake_objs = collect_cmake_objects()
     all_objs = [obj for _, obj, _ in jobs] + cmake_objs
-    link_and_package(sdk_out, extra_objs, all_objs)
+    link_and_package(sdk_out, extra_objs, all_objs, pgo=args.pgo)
 
 
 if __name__ == '__main__':

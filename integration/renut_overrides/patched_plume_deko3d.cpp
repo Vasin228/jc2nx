@@ -434,6 +434,9 @@ namespace plume {
             return;
         gpu = dkMemBlockGetGpuAddr(block);
         cpu = static_cast<uint8_t *>(dkMemBlockGetCpuAddr(block));
+        if (cpu && cpuCached && desc.heapType == RenderHeapType::READBACK) {
+            armDCacheFlush(cpu, size_t(size));
+        }
         g_deko3dStats.bufferBytes += size;
         {
             std::lock_guard<std::mutex> lock(device->bufferMutex);
@@ -463,12 +466,12 @@ namespace plume {
     }
 
     void Deko3DBuffer::unmap(uint32_t, const RenderRange *writtenRange) {
-        if (!cpuCached || !block)
+        if (!cpuCached || !block || desc.heapType != RenderHeapType::UPLOAD)
             return;
         uint64_t begin = 0, end = desc.size;
         if (writtenRange != nullptr) {
-            begin = writtenRange->begin;
-            end = writtenRange->end;
+            end = std::min(writtenRange->end, desc.size);
+            begin = std::min(writtenRange->begin, end);
         }
         // banjo-nx (2026-10-19, CPU proposal 14): a clean (dc cvac) of the written lines, not deko3d's clean and
         // invalidate (dc civac): only upload buffers are CPU-cached (written by the CPU, read by the GPU, never read
@@ -810,7 +813,13 @@ namespace plume {
         logf("deko3d says (%s, result %d): %s", context ? context : "", int(result), message ? message : "");
     }
 
-    Deko3DDevice::Deko3DDevice() {}
+    static std::mutex g_lastDeviceMutex;
+    static Deko3DDevice *g_lastDevice = nullptr;
+
+    Deko3DDevice::Deko3DDevice() {
+        std::lock_guard<std::mutex> lock(g_lastDeviceMutex);
+        g_lastDevice = this;
+    }
 
     static void *compileThreadEntry(void *arg) {
         static_cast<Deko3DDevice *>(arg)->compileWorker();
@@ -904,6 +913,11 @@ namespace plume {
     }
 
     Deko3DDevice::~Deko3DDevice() {
+        {
+            std::lock_guard<std::mutex> lock(g_lastDeviceMutex);
+            if (g_lastDevice == this)
+                g_lastDevice = nullptr;
+        }
         if (queue)
             dkQueueWaitIdle(queue);
         {
@@ -2068,3 +2082,16 @@ namespace plume {
         return d && d->queue && dkQueueIsInErrorState(d->queue);
     }
 };
+
+bool Jc2Deko3DCompileCompute(const std::string &glsl, std::vector<uint8_t> &out_dksh, std::string &out_log) {
+    plume::Deko3DDevice *dev = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(plume::g_lastDeviceMutex);
+        dev = plume::g_lastDevice;
+    }
+    if (!dev) {
+        out_log = "Deko3DDevice unavailable";
+        return false;
+    }
+    return dev->compile(DkStage_Compute, glsl, out_dksh, out_log);
+}

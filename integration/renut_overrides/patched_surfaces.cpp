@@ -42,9 +42,9 @@ REXCVAR_DEFINE_BOOL(sa2_renut_dock_resolution, true, "SA2/Renderer",
 
 #if defined(TIMESHIFT_RECOMP)
 REXCVAR_DEFINE_STRING(renut_resolution, "Auto", "Nuts&Bolts/Graphics",
-                      "Internal render resolution: Auto (720p docked, 540p handheld), 540p, 720p, "
+                      "Internal render resolution: Auto (540p docked, 360p handheld), 360p, 450p, 540p, 720p, "
                       "1080p, 1440p or 4K (2160 lines). Applies from the next frame.")
-    .allowed({"Auto", "480p", "540p", "720p", "1080p", "1440p", "4K"});
+    .allowed({"Auto", "360p", "450p", "480p", "540p", "720p", "1080p", "1440p", "4K"});
 #else
 REXCVAR_DEFINE_STRING(renut_resolution, "720p", "Nuts&Bolts/Graphics",
                       "Internal render resolution, by its height: 480p, 720p (the game's own), "
@@ -73,7 +73,11 @@ namespace {
 RenderScale g_resolution_scale;
 bool g_resolution_latched = false;
 
-std::unordered_map<const HostSurface *, bool> g_surface_is_srgb;
+struct SurfaceSrgbEntry {
+  const HostSurface *surface = nullptr;
+  bool is_gamma = false;
+};
+std::vector<SurfaceSrgbEntry> g_surface_is_srgb;
 struct SrgbRtView {
   uint64_t generation = 0;
   std::unique_ptr<plume::RenderTextureView> view;
@@ -85,7 +89,14 @@ inline void UpdateSurfaceSrgbFlag(const HostSurface *surface, const d3d::Surface
       !d3d::IsDepthFormat(desc.Format) && IsDeko3D() && Jc2SrgbRtOn() &&
       static_cast<GpuColorFormat>((u32(desc.ColorInfo) >> 16) & 0xFu) ==
           GpuColorFormat::Fmt8_8_8_8_Gamma;
-  g_surface_is_srgb[surface] = is_gamma;
+  for (SurfaceSrgbEntry &e : g_surface_is_srgb) {
+    if (e.surface == surface) {
+      e.is_gamma = is_gamma;
+      return;
+    }
+  }
+  if (is_gamma)
+    g_surface_is_srgb.push_back({surface, true});
 }
 
 struct FramebufferKey {
@@ -207,7 +218,7 @@ void RetireTarget(HostSurface &surface) {
     Video::RetireLocked(std::move(it->second.view));
     g_srgb_rt_views.erase(it);
   }
-  g_surface_is_srgb.erase(&surface);
+  std::erase_if(g_surface_is_srgb, [&](const SurfaceSrgbEntry &e) { return e.surface == &surface; });
   if (surface.sample_slot != UINT32_MAX)
     Video::FreeTextureSlotLocked(surface.sample_slot);
   surface.sample_slot = UINT32_MAX;
@@ -325,12 +336,13 @@ void LatchResolutionScaleLocked() {
 #endif
   RenderScale scale{};
   if (resolution == "Auto" || resolution.empty()) {
-    scale.code = docked ? 0u : 1u;
+    scale.code = docked ? 1u : 4u;
   } else {
-    scale.code = (resolution == "540p" || resolution == "480p") ? 1u
+    scale.code = resolution == "360p"  ? 4u
+               : resolution == "450p"  ? 6u
+               : (resolution == "540p" || resolution == "480p") ? 1u
                : resolution == "1080p" ? 2u
                : resolution == "1440p" ? 3u
-               : resolution == "4K"    ? 4u
                                        : 0u;
   }
   constexpr bool follow_mode = false;
@@ -853,13 +865,20 @@ uint32_t DepthImageViewSlotLocked(plume::RenderTexture *texture, plume::RenderFo
 }
 
 uint8_t SurfaceSrgbMaskLocked(HostSurface *const *colors, uint32_t color_count) {
+  if (g_surface_is_srgb.empty())
+    return 0;
   uint8_t mask = 0;
   for (uint32_t i = 0; i < color_count && i < d3d::kMaxRenderTargets; ++i) {
-    if (!colors[i])
+    const HostSurface *c = colors[i];
+    if (!c)
       continue;
-    auto it = g_surface_is_srgb.find(colors[i]);
-    if (it != g_surface_is_srgb.end() && it->second)
-      mask |= static_cast<uint8_t>(1u << i);
+    for (const SurfaceSrgbEntry &e : g_surface_is_srgb) {
+      if (e.surface == c) {
+        if (e.is_gamma)
+          mask |= static_cast<uint8_t>(1u << i);
+        break;
+      }
+    }
   }
   return mask;
 }

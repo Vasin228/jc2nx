@@ -45,6 +45,8 @@ inline FastSyncSlot g_slots[kMaxSlots]{};
 inline Mutex g_alloc_mtx = 0;
 inline uint16_t g_free_stack[kMaxSlots]{};
 inline uint32_t g_free_top = 0;
+inline uint16_t g_reclaim_stack[kMaxSlots]{};
+inline uint32_t g_reclaim_top = 0;
 inline uint32_t g_next_fresh = 0;
 
 inline Mutex g_multi_mtx = 0;
@@ -96,6 +98,22 @@ struct MultiRefGuard {
 
 inline uint32_t AllocSlot(SyncKind kind, int32_t count, int32_t max_count) noexcept {
   mutexLock(&g_alloc_mtx);
+  if (g_free_top == 0u && g_reclaim_top > 0u) {
+    uint32_t keep = 0u;
+    for (uint32_t i = 0u; i < g_reclaim_top; ++i) {
+      const uint16_t r_idx = g_reclaim_stack[i];
+      FastSyncSlot& rs = g_slots[r_idx];
+      mutexLock(&rs.mtx);
+      const bool idle = (rs.waiters == 0u) && (rs.multi_refs.load(std::memory_order_seq_cst) == 0u);
+      mutexUnlock(&rs.mtx);
+      if (idle) {
+        g_free_stack[g_free_top++] = r_idx;
+      } else {
+        g_reclaim_stack[keep++] = r_idx;
+      }
+    }
+    g_reclaim_top = keep;
+  }
   uint32_t idx = kMaxSlots;
   if (g_free_top > 0u) {
     idx = g_free_stack[--g_free_top];
@@ -137,8 +155,13 @@ inline bool CloseSlot(uint32_t h) noexcept {
   if (s.waiters > 0u) {
     condvarWakeAll(&s.cv);
   }
+  const bool busy = (s.waiters > 0u) || (s.multi_refs.load(std::memory_order_seq_cst) > 0u);
   mutexUnlock(&s.mtx);
-  g_free_stack[g_free_top++] = static_cast<uint16_t>(idx);
+  if (busy) {
+    g_reclaim_stack[g_reclaim_top++] = static_cast<uint16_t>(idx);
+  } else {
+    g_free_stack[g_free_top++] = static_cast<uint16_t>(idx);
+  }
   mutexUnlock(&g_alloc_mtx);
   NotifyMultiWaiters(s);
   return true;
@@ -306,12 +329,9 @@ inline uint32_t ReleaseSemaphoreFast(uint8_t* base, uint32_t h, int32_t rel_coun
   return kStatusSuccess;
 }
 
-inline uint32_t WaitSingleFast(uint8_t* base, uint32_t h, uint32_t timeout_ptr) noexcept {
+inline uint32_t WaitSingleTimeoutFast(uint32_t h, bool has_timeout, uint64_t rel_ns) noexcept {
   const uint32_t idx = SlotIndex(h);
   const uint32_t gen = HandleGen(h);
-  bool has_timeout = false;
-  uint64_t rel_ns = UINT64_MAX;
-  ReadTimeoutNs(base, timeout_ptr, has_timeout, rel_ns);
 
   FastSyncSlot& s = g_slots[idx];
   mutexLock(&s.mtx);
@@ -357,6 +377,30 @@ inline uint32_t WaitSingleFast(uint8_t* base, uint32_t h, uint32_t timeout_ptr) 
   return status;
 }
 
+inline void MsToTimeoutNs(uint32_t timeout_ms, bool& has_timeout, uint64_t& rel_ns) noexcept {
+  if (timeout_ms == 0xFFFFFFFFu) {
+    has_timeout = false;
+    rel_ns = UINT64_MAX;
+  } else {
+    has_timeout = true;
+    rel_ns = static_cast<uint64_t>(timeout_ms) * 1000000ull;
+  }
+}
+
+inline uint32_t WaitSingleMsFast(uint32_t h, uint32_t timeout_ms) noexcept {
+  bool has_timeout = false;
+  uint64_t rel_ns = UINT64_MAX;
+  MsToTimeoutNs(timeout_ms, has_timeout, rel_ns);
+  return WaitSingleTimeoutFast(h, has_timeout, rel_ns);
+}
+
+inline uint32_t WaitSingleFast(uint8_t* base, uint32_t h, uint32_t timeout_ptr) noexcept {
+  bool has_timeout = false;
+  uint64_t rel_ns = UINT64_MAX;
+  ReadTimeoutNs(base, timeout_ptr, has_timeout, rel_ns);
+  return WaitSingleTimeoutFast(h, has_timeout, rel_ns);
+}
+
 inline uint32_t TryAcquireFastZero(uint32_t h) noexcept {
   const uint32_t idx = SlotIndex(h);
   const uint32_t gen = HandleGen(h);
@@ -381,12 +425,9 @@ inline bool IsSignaledFast(uint32_t h) noexcept {
   return ok;
 }
 
-inline uint32_t WaitMultipleAllFast(uint8_t* base, uint32_t count, const uint32_t* handles,
-                                    uint32_t wait_type, uint32_t timeout_ptr) noexcept {
-  bool has_timeout = false;
-  uint64_t rel_ns = UINT64_MAX;
-  ReadTimeoutNs(base, timeout_ptr, has_timeout, rel_ns);
-
+inline uint32_t WaitMultipleTimeoutFast(uint32_t count, const uint32_t* handles,
+                                        uint32_t wait_type, bool has_timeout,
+                                        uint64_t rel_ns) noexcept {
   if (wait_type != 0u) {
     // WaitAny: uncontended fast scan before registering multi-waiter.
     for (uint32_t i = 0u; i < count; ++i) {
@@ -469,6 +510,9 @@ inline uint32_t WaitMultipleAllFast(uint8_t* base, uint32_t count, const uint32_
     bool dup = false;
     for (uint32_t j = 0u; j < uniq; ++j) {
       if (sorted[j].idx == idx) {
+        if (sorted[j].gen != gen) {
+          return kStatusInvalidParameter;
+        }
         dup = true;
         break;
       }
@@ -496,8 +540,8 @@ inline uint32_t WaitMultipleAllFast(uint8_t* base, uint32_t count, const uint32_
       }
     }
     if (valid && ready) {
-      for (uint32_t i = 0u; i < count; ++i) {
-        TryAcquireLocked(g_slots[SlotIndex(handles[i])]);
+      for (uint32_t i = 0u; i < uniq; ++i) {
+        TryAcquireLocked(g_slots[sorted[i].idx]);
       }
     }
     for (uint32_t i = uniq; i > 0u; --i) {
@@ -547,6 +591,22 @@ inline uint32_t WaitMultipleAllFast(uint8_t* base, uint32_t count, const uint32_
     mutexUnlock(&g_multi_mtx);
   }
   return status;
+}
+
+inline uint32_t WaitMultipleAllFast(uint8_t* base, uint32_t count, const uint32_t* handles,
+                                    uint32_t wait_type, uint32_t timeout_ptr) noexcept {
+  bool has_timeout = false;
+  uint64_t rel_ns = UINT64_MAX;
+  ReadTimeoutNs(base, timeout_ptr, has_timeout, rel_ns);
+  return WaitMultipleTimeoutFast(count, handles, wait_type, has_timeout, rel_ns);
+}
+
+inline uint32_t WaitMultipleMsFast(uint32_t count, const uint32_t* handles,
+                                   uint32_t wait_all, uint32_t timeout_ms) noexcept {
+  bool has_timeout = false;
+  uint64_t rel_ns = UINT64_MAX;
+  MsToTimeoutNs(timeout_ms, has_timeout, rel_ns);
+  return WaitMultipleTimeoutFast(count, handles, (wait_all != 0u) ? 0u : 1u, has_timeout, rel_ns);
 }
 
 }  // namespace jc2::fast_sync

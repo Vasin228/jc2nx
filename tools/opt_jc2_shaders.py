@@ -46,29 +46,245 @@ def dksh_stats(path: Path) -> tuple[int, int, int, int]:
     return len(data), code_sz, ngprs, scratch
 
 
-VS_FMA_RE = re.compile(
-    r"(\((?:[^()]+)\*\s*g_UboVertex\.v\[(\d+)u\][.\w]*\))\s*\+\s*"
-    r"(\((?:[^()]+)\*\s*g_UboVertex\.v\[(\d+)u\][.\w]*\)(?:\.[xyzw]{1,4})?)"
+_SWZ_RE = re.compile(r'^\.[xyzw]{1,4}')
+_UBO_V_RHS_RE = re.compile(
+    r'^(?:vec4\()?\s*g_UboVertex\.v\[(\d+)u\](?:\.[xyzw]{1,4})?\)?(?:\.[xyzw]{1,4})?$'
 )
 
 
+def _find_matching_paren(s: str, open_idx: int) -> int:
+    depth = 0
+    for i in range(open_idx, len(s)):
+        c = s[i]
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _extract_ubo_v_idx(expr: str) -> int | None:
+    depth = 0
+    mul_idx = -1
+    for i, c in enumerate(expr):
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+        elif c == '*' and depth == 0:
+            mul_idx = i
+    if mul_idx < 0:
+        return None
+    rhs = expr[mul_idx + 1:].strip()
+    m = _UBO_V_RHS_RE.match(rhs)
+    return int(m.group(1)) if m else None
+
+
+def _swap_fma_in_expr(line: str) -> tuple[str, int]:
+    swaps = 0
+    i = 0
+    while i < len(line):
+        if line[i] != '(':
+            i += 1
+            continue
+        c1 = _find_matching_paren(line, i)
+        if c1 < 0:
+            break
+        sw1 = _SWZ_RE.match(line[c1 + 1:])
+        end1 = c1 + 1 + (len(sw1.group(0)) if sw1 else 0)
+        m_plus = re.match(r'\s*\+\s*\(', line[end1:])
+        if m_plus:
+            open2 = end1 + m_plus.end() - 1
+            c2 = _find_matching_paren(line, open2)
+            if c2 > 0:
+                sw2 = _SWZ_RE.match(line[c2 + 1:])
+                end2 = c2 + 1 + (len(sw2.group(0)) if sw2 else 0)
+                k1 = _extract_ubo_v_idx(line[i + 1:c1])
+                k2 = _extract_ubo_v_idx(line[open2 + 1:c2])
+                if k1 is not None and k2 is not None and k2 == k1 + 1:
+                    t1 = line[i:end1]
+                    t2 = line[open2:end2]
+                    line = line[:i] + t2 + line[end1:open2] + t1 + line[end2:]
+                    swaps += 1
+                    i += 1
+                    continue
+        i += 1
+    return line, swaps
+
+
 def fix_vs_fma_invariance(text: str) -> tuple[str, int]:
-    """Swap ((A * M[k]) + (B * M[k+1])) -> ((B * M[k+1]) + (A * M[k])) on vec4 lines
+    """Swap ((A * M[k]) + (B * M[k+1])) -> ((B * M[k+1]) + (A * M[k])) on vec3/vec4 lines
     so Mesa st_glsl_to_tgsi emits MUL(B, c[k+1]) + MAD(A, c[k]) matching Xenos FMA order.
     """
     replaced = 0
     out_lines: list[str] = []
     for line in text.splitlines(keepends=True):
-        if line.lstrip().startswith('vec4 '):
-            def _swap(m: re.Match[str]) -> str:
-                nonlocal replaced
-                if int(m.group(4)) == int(m.group(2)) + 1:
-                    replaced += 1
-                    return f'{m.group(3)} + {m.group(1)}'
-                return m.group(0)
-            line = VS_FMA_RE.sub(_swap, line)
+        s = line.lstrip()
+        if s.startswith('vec4 ') or s.startswith('vec3 '):
+            line, n = _swap_fma_in_expr(line)
+            replaced += n
         out_lines.append(line)
     return ''.join(out_lines), replaced
+
+
+PS_DOT_DIV0_RE = re.compile(
+    r'clamp\(1\.0 / (dot\(vec4\([^()]+\)(?:\.[xyzw]{1,4})?, [^(),]+\)), ([^(),]+), ([^()]+)\)'
+)
+
+
+def fix_ps_water_div0(text: str) -> tuple[str, int]:
+    """Guard 1.0 / dot(vec4(...), w) against zero-denominator FLT_MAX/INF blowups."""
+    return PS_DOT_DIV0_RE.subn(r'clamp(1.0 / max(\1, 1e-4), \2, \3)', text)
+
+
+_SCALE4_RE = re.compile(r'(\(\w+ == 4u\),\s*)3\.0,')
+_SCALE6_RE = re.compile(r'(\(\w+ == 6u\),\s*)6\.0,')
+
+
+def patch_handheld_res_scales(text: str) -> tuple[str, int]:
+    """Repurpose renutTextureScale codes 4 (3.0 -> 0.5 = 360p) and 6 (6.0 -> 0.625 = 450p)."""
+    text, n4 = _SCALE4_RE.subn(r'\g<1>0.5,', text)
+    text, n6 = _SCALE6_RE.subn(r'\g<1>0.625,', text)
+    return text, n4 + n6
+
+
+_SHADOW_PCF4_RE = re.compile(
+    r'^(?P<indent>[ \t]*)float (?P<var>_\d+) = (?P<expr>clamp\(\(clamp\([^\n]*texture\(dk_tex_b6,[^\n]+\) \* g_UboPixel\.v\[54u\]\.z\) \+ g_UboPixel\.v\[54u\]\.w, 0\.0, 1\.0\));$',
+    re.M,
+)
+
+
+def patch_shadow_off_fast(text: str) -> tuple[str, int]:
+    """Skip 4-tap PCF dk_tex_b6 shadow reads via uniform g_UboShared.v[84u].z when Shadows=Off."""
+    if 'g_UboShared.v[84u].z' in text:
+        return text, 0
+
+    def repl(m: re.Match[str]) -> str:
+        ind = m.group('indent')
+        var = m.group('var')
+        expr = m.group('expr')
+        return (
+            f'{ind}float {var};\n'
+            f'{ind}if (g_UboShared.v[84u].z != 0u)\n'
+            f'{ind}{{\n'
+            f'{ind}    {var} = clamp(g_UboPixel.v[54u].z + g_UboPixel.v[54u].w, 0.0, 1.0);\n'
+            f'{ind}}}\n'
+            f'{ind}else\n'
+            f'{ind}{{\n'
+            f'{ind}    {var} = {expr};\n'
+            f'{ind}}}'
+        )
+
+    return _SHADOW_PCF4_RE.subn(repl, text)
+
+
+_D15_BLUR_LINE_RE = re.compile(
+    r'^(?P<indent>[ \t]*)vec3 (?P<var>_\d+) = (?P<expr>\(\(\(texture\(dk_tex_b4, [^\n]+\)\.xyz);$',
+    re.M,
+)
+
+
+def patch_postfx_d15_bypass(stem: str, text: str) -> tuple[str, int]:
+    """In ps_D15CBE5C115C4519, bypass dk_tex_b4 640x360 blur sample when g_UboShared.v[84u].w != 0."""
+    if stem != 'ps_D15CBE5C115C4519' or 'g_UboShared.v[84u].w' in text:
+        return text, 0
+
+    def repl(m: re.Match[str]) -> str:
+        ind = m.group('indent')
+        var = m.group('var')
+        expr = m.group('expr')
+        return (
+            f'{ind}vec3 {var};\n'
+            f'{ind}if (g_UboShared.v[84u].w != 0u)\n'
+            f'{ind}{{\n'
+            f'{ind}    {var} = _163;\n'
+            f'{ind}}}\n'
+            f'{ind}else\n'
+            f'{ind}{{\n'
+            f'{ind}    {var} = {expr};\n'
+            f'{ind}}}'
+        )
+
+    return _D15_BLUR_LINE_RE.subn(repl, text)
+
+
+HORIZON_HDR_PS = {
+    'ps_3AFC310977636268', 'ps_B6BBE2869A465EE3',
+    'ps_CA9DAB4A01F2E3F9', 'ps_EB58E42EAF497F14',
+}
+
+
+def fix_ps_packed_color_interp(stem: str, text: str) -> tuple[str, int]:
+    """Snap packed integer+fraction vertex colors (R*0.5 + floor(B*255)) just below integer boundaries
+    so perspective interpolation rounding (e.g. 126.999992) does not wrap fract() to 1.0 (magenta dots).
+    """
+    if '// jc2-packed-color-snap' in text:
+        return text, 0
+    guard = (
+        '    // jc2-packed-color-snap\n'
+        '    vec2 _dk_pzw = DK_IN_in_var_TEXCOORD0.zw;\n'
+        '    vec2 _dk_przw = floor(_dk_pzw + vec2(0.5));\n'
+        '    _dk_pzw = mix(_dk_pzw, _dk_przw, bvec2((_dk_pzw.x < _dk_przw.x) && ((_dk_przw.x - _dk_pzw.x) < 0.002), '
+        '(_dk_pzw.y < _dk_przw.y) && ((_dk_przw.y - _dk_pzw.y) < 0.002)));\n'
+    )
+    if stem == 'ps_5B5BDD9588E39A86':
+        old = (
+            '    vec2 _92 = fract(DK_IN_in_var_TEXCOORD0.zw).xy;\n'
+            '    vec2 _93 = _92 + _92;\n'
+            '    vec4 _94 = vec4(_93.x, _93.y, 0.0, _87.w);\n'
+            '    _94.z = g_UboPixel.v[255u].x * floor(DK_IN_in_var_TEXCOORD0.z);\n'
+        )
+        new = (
+            guard
+            + '    vec2 _92 = fract(_dk_pzw).xy;\n'
+            + '    vec2 _93 = _92 + _92;\n'
+            + '    vec4 _94 = vec4(_93.x, _93.y, 0.0, _87.w);\n'
+            + '    _94.z = g_UboPixel.v[255u].x * floor(_dk_pzw.x);\n'
+        )
+        if old not in text:
+            raise AssertionError(f'Expected packed color unpack block not found in {stem}')
+        return text.replace(old, new, 1), 1
+    if stem == 'ps_9A5A86783F41E9F1':
+        old = (
+            '    vec2 _89 = fract(DK_IN_in_var_TEXCOORD0.zw);\n'
+            '    vec4 _90 = vec4(_89.x, _89.y, 0.0, vec4(0.0).w);\n'
+            '    _90.z = floor(DK_IN_in_var_TEXCOORD0.z);\n'
+        )
+        new = (
+            guard
+            + '    vec2 _89 = fract(_dk_pzw);\n'
+            + '    vec4 _90 = vec4(_89.x, _89.y, 0.0, vec4(0.0).w);\n'
+            + '    _90.z = floor(_dk_pzw.x);\n'
+        )
+        if old not in text:
+            raise AssertionError(f'Expected packed color unpack block not found in {stem}')
+        return text.replace(old, new, 1), 1
+    return text, 0
+
+
+def fix_ps_hdr_sanitize(text: str) -> tuple[str, int]:
+    """Guard inversesqrt(abs(...)) and sanitize NaN/INF/negative outputs to [0, 65000] on water PS."""
+    if '// jc2-hdr-sanitize' in text:
+        return text, 0
+    changes = 0
+    text, n_rsq = re.subn(r'inversesqrt\(abs\(([^()]+)\)\)', r'inversesqrt(max(abs(\1), 1e-8))', text)
+    changes += n_rsq
+    sanitize_stmt = (
+        '    // jc2-hdr-sanitize\n'
+        '    out_var_SV_Target0 = clamp(mix(out_var_SV_Target0, vec4(0.0), bvec4('
+        'isnan(out_var_SV_Target0.x) || isinf(out_var_SV_Target0.x), '
+        'isnan(out_var_SV_Target0.y) || isinf(out_var_SV_Target0.y), '
+        'isnan(out_var_SV_Target0.z) || isinf(out_var_SV_Target0.z), '
+        'isnan(out_var_SV_Target0.w) || isinf(out_var_SV_Target0.w))), vec4(0.0), vec4(65000.0));\n'
+        '}\n'
+    )
+    stripped = text.rstrip()
+    if stripped.endswith('}'):
+        text = stripped[:-1] + sanitize_stmt
+        changes += 1
+    return text, changes
 
 
 def sha256_file(path: Path) -> str:
@@ -268,12 +484,50 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--only-7e', action='store_true', help='Rebuild only vs_7E0105608F89A307 and repack BDKG/BDKC')
     parser.add_argument('--fix-fma-only', action='store_true', help='Apply VS FMA invariance fix, recompile modified VS, and repack BDKG/BDKC')
+    parser.add_argument('--fix-water-div0-only', action='store_true', help='Apply PS 1.0/dot div0 guard, recompile modified PS, and repack BDKG/BDKC')
+    parser.add_argument('--fix-horizon-hdr', action='store_true', help='Sanitize NaN/INF/negative HDR outputs on horizon/post/water PS and repack BDKG/BDKC')
+    parser.add_argument('--only-p053', action='store_true', help='Apply p053 shadow-off + postfx GLSL patches, compile DKSH, and repack BDKG/BDKC')
     args = parser.parse_args()
 
     for req in (GLSL_OPT_PY, UAM_HOST):
         if not req.exists():
             print(f'ERROR: missing required tool: {req}', file=sys.stderr)
             sys.exit(1)
+
+    if args.only_p053:
+        modified: list[Path] = []
+        sh_cnt = 0
+        d15_cnt = 0
+        for p in sorted(GLSL_DIR.glob('ps_*.glsl')):
+            orig = p.read_text(encoding='utf-8')
+            fixed, n1 = patch_shadow_off_fast(orig)
+            fixed2, n2 = patch_postfx_d15_bypass(p.stem, fixed)
+            if n1 > 0 or n2 > 0:
+                p.write_text(fixed2, encoding='utf-8', newline='\n')
+                modified.append(p)
+                sh_cnt += n1
+                d15_cnt += n2
+        print(f'p053 GLSL patches: shadow_off={sh_cnt}, postfx_d15={d15_cnt} ({len(modified)} files)', flush=True)
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        DKSH_DIR.mkdir(parents=True, exist_ok=True)
+        rows_by_shader: dict[str, dict] = {}
+        for p in modified:
+            stem, row, fb = compile_one_uam(p)
+            if fb or not row['success']:
+                raise AssertionError(f'{stem} failed or fell back: fb={fb} row={row}')
+            st = dksh_stats(DKSH_DIR / f'{stem}.dksh')
+            if st[3] != 0:
+                raise AssertionError(f'{stem} scratch spill after p053 fix: {st[3]}')
+            rows_by_shader[row['shader']] = row
+        if rows_by_shader:
+            rep_path = DEKO_DIR / 'report.json'
+            if rep_path.exists():
+                rep = json.loads(rep_path.read_text(encoding='utf-8'))
+                rep['rows'] = [rows_by_shader.get(r.get('shader', ''), r) for r in rep.get('rows', [])]
+                rep_path.write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
+            print('Repackaging BDKG / BDKC caches via build_jc2_shaders.py --pack-only...', flush=True)
+            subprocess.run(['python3', str(ROOT / 'tools/build_jc2_shaders.py'), '--pack-only'], check=True)
+        return
 
     if args.fix_fma_only:
         vs_files = sorted(GLSL_DIR.glob('vs_*.glsl'))
@@ -299,6 +553,75 @@ def main():
             st = dksh_stats(DKSH_DIR / f'{stem}.dksh')
             if st[3] != 0:
                 raise AssertionError(f'{stem} scratch spill after FMA fix: {st[3]}')
+            rows_by_shader[row['shader']] = row
+        rep_path = DEKO_DIR / 'report.json'
+        if rep_path.exists():
+            rep = json.loads(rep_path.read_text(encoding='utf-8'))
+            rep['rows'] = [rows_by_shader.get(r.get('shader', ''), r) for r in rep.get('rows', [])]
+            rep_path.write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
+        print('Repackaging BDKG / BDKC caches via build_jc2_shaders.py --pack-only...', flush=True)
+        subprocess.run(['python3', str(ROOT / 'tools/build_jc2_shaders.py'), '--pack-only'], check=True)
+        return
+
+    if args.fix_horizon_hdr:
+        modified: list[Path] = []
+        total_repls = 0
+        for stem in sorted(HORIZON_HDR_PS):
+            p = GLSL_DIR / f'{stem}.glsl'
+            if not p.exists():
+                continue
+            orig = p.read_text(encoding='utf-8')
+            fixed, n = fix_ps_hdr_sanitize(orig)
+            if n > 0:
+                p.write_text(fixed, encoding='utf-8', newline='\n')
+                modified.append(p)
+                total_repls += n
+        print(f'fix_ps_hdr_sanitize: {total_repls} replacements across {len(modified)} PS shaders', flush=True)
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        DKSH_DIR.mkdir(parents=True, exist_ok=True)
+        rows_by_shader: dict[str, dict] = {}
+        for p in modified:
+            stem, row, fb = compile_one_uam(p)
+            if fb or not row['success']:
+                raise AssertionError(f'{stem} failed or fell back: fb={fb} row={row}')
+            st = dksh_stats(DKSH_DIR / f'{stem}.dksh')
+            if st[3] != 0:
+                raise AssertionError(f'{stem} scratch spill after HDR sanitize fix: {st[3]}')
+            rows_by_shader[row['shader']] = row
+        if rows_by_shader:
+            rep_path = DEKO_DIR / 'report.json'
+            if rep_path.exists():
+                rep = json.loads(rep_path.read_text(encoding='utf-8'))
+                rep['rows'] = [rows_by_shader.get(r.get('shader', ''), r) for r in rep.get('rows', [])]
+                rep_path.write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
+            print('Repackaging BDKG / BDKC caches via build_jc2_shaders.py --pack-only...', flush=True)
+            subprocess.run(['python3', str(ROOT / 'tools/build_jc2_shaders.py'), '--pack-only'], check=True)
+        return
+
+    if args.fix_water_div0_only:
+        ps_files = sorted(GLSL_DIR.glob('ps_*.glsl'))
+        modified: list[Path] = []
+        total_repls = 0
+        for p in ps_files:
+            orig = p.read_text(encoding='utf-8')
+            fixed, n = fix_ps_water_div0(orig)
+            if n > 0:
+                p.write_text(fixed, encoding='utf-8', newline='\n')
+                modified.append(p)
+                total_repls += n
+        print(f'fix_ps_water_div0: {total_repls} replacements across {len(modified)} PS shaders', flush=True)
+        if not modified:
+            raise AssertionError('Expected PS 1.0/dot div0 matches, found 0')
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        DKSH_DIR.mkdir(parents=True, exist_ok=True)
+        rows_by_shader: dict[str, dict] = {}
+        for p in modified:
+            stem, row, fb = compile_one_uam(p)
+            if fb or not row['success']:
+                raise AssertionError(f'{stem} failed or fell back: fb={fb} row={row}')
+            st = dksh_stats(DKSH_DIR / f'{stem}.dksh')
+            if st[3] != 0:
+                raise AssertionError(f'{stem} scratch spill after water div0 fix: {st[3]}')
             rows_by_shader[row['shader']] = row
         rep_path = DEKO_DIR / 'report.json'
         if rep_path.exists():
@@ -400,6 +723,37 @@ def main():
             fma_files += 1
             fma_repls += n
     print(f'fix_vs_fma_invariance: {fma_repls} replacements across {fma_files} VS shaders', flush=True)
+
+    ps_div0_files = 0
+    ps_div0_repls = 0
+    ps_packed_files = 0
+    ps_scale_files = 0
+    for p in sorted(GLSL_DIR.glob('ps_*.glsl')):
+        orig = p.read_text(encoding='utf-8')
+        fixed, n = fix_ps_water_div0(orig)
+        if n > 0:
+            ps_div0_files += 1
+            ps_div0_repls += n
+        fixed2, n2 = fix_ps_packed_color_interp(p.stem, fixed)
+        if n2 > 0:
+            ps_packed_files += 1
+            fixed = fixed2
+        fixed3, n3 = patch_handheld_res_scales(fixed)
+        if n3 > 0:
+            ps_scale_files += 1
+            fixed = fixed3
+        fixed4, n4 = patch_shadow_off_fast(fixed)
+        if n4 > 0:
+            fixed = fixed4
+        fixed5, n5 = patch_postfx_d15_bypass(p.stem, fixed)
+        if n5 > 0:
+            fixed = fixed5
+        if n > 0 or n2 > 0 or n3 > 0 or n4 > 0 or n5 > 0:
+            p.write_text(fixed, encoding='utf-8', newline='\n')
+    print(f'fix_ps_water_div0: {ps_div0_repls} replacements across {ps_div0_files} PS shaders', flush=True)
+    print(f'fix_ps_packed_color_interp: {ps_packed_files} PS shaders patched', flush=True)
+    print(f'patch_handheld_res_scales: {ps_scale_files} PS shaders patched (code 4=0.5, code 6=0.625)', flush=True)
+    assert ps_packed_files == 2, f'Expected 2 packed-color PS shaders, got {ps_packed_files}'
 
     glsl_files = sorted(GLSL_DIR.glob('*.glsl'))
     for d in (DKSH_DIR, LOGS_DIR):

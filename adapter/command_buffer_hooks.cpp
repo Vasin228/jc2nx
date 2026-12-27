@@ -91,24 +91,15 @@ void FastUnsetAll(PPCContext& ctx, uint8_t* base, uint32_t device, std::span<uin
     ctx.fpscr = c.fpscr;
   }
 
-  const uint32_t fence_be = __builtin_bswap32(fence);
-  auto stamp = [&](uint32_t res) {
-    if (res) {
-      std::memcpy(base + res + 8u, &fence_be, sizeof(fence_be));
-    }
-  };
-
   uint64_t p2_be = 0;
   std::memcpy(&p2_be, dev.data() + 16u, sizeof(p2_be));
   uint64_t p2 = __builtin_bswap64(p2_be);
 
   // VertexShader
-  stamp(Word(dev, 12872u));
   Put(dev, 12872u, 0u);
   dev[10942u] &= 0x7Fu;
 
   // PixelShader
-  stamp(Word(dev, 12868u));
   Put(dev, 12868u, 0u);
   p2 |= 0x120000ull;
 
@@ -117,14 +108,12 @@ void FastUnsetAll(PPCContext& ctx, uint8_t* base, uint32_t device, std::span<uin
   p2 |= 0x80000ull;
 
   // Indices
-  stamp(Word(dev, 12612u));
   Put(dev, 12612u, 0u);
 
   // StreamSources (0..15)
   for (uint32_t i = 0u; i < 16u; ++i) {
     const uint32_t off = 12636u + i * 4u;
-    if (const uint32_t old = Word(dev, off)) {
-      stamp(old);
+    if (Word(dev, off) != 0u) {
       Put(dev, off, 0u);
     }
     dev[12704u + i] = 1u;
@@ -137,8 +126,7 @@ void FastUnsetAll(PPCContext& ctx, uint8_t* base, uint32_t device, std::span<uin
   for (uint32_t i = 0u; i < 26u; ++i) {
     dev[1152u + i * 24u + 3u] &= 0xFCu;
     const uint32_t off = 12720u + i * 4u;
-    if (const uint32_t old = Word(dev, off)) {
-      stamp(old);
+    if (Word(dev, off) != 0u) {
       Put(dev, off, 0u);
     }
   }

@@ -2,6 +2,7 @@
  * @file    gpu/overlay/overlay_drawer.cpp
  */
 #include "renut_engine/gpu/overlay/overlay_drawer.h"
+#include "jc2_lsfg.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,14 +38,11 @@
 #if defined(TIMESHIFT_RECOMP)
 REXCVAR_DEFINE_BOOL(renut_fps_overlay, true, "Renut",
                     "Draw real-time FPS/frametime HUD overlay on screen");
-REXCVAR_DECLARE(bool, renut_skip_shadows);
-REXCVAR_DECLARE(std::string, jc2_shadow_mode);
+REXCVAR_DECLARE(bool, jc2_low_perf_mode);
 REXCVAR_DECLARE(int32_t, jc2_output_gamma_pct);
 REXCVAR_DECLARE(std::string, renut_fps_cap);
 REXCVAR_DECLARE(std::string, renut_resolution);
-REXCVAR_DECLARE(bool, renut_fxaa);
 REXCVAR_DECLARE(std::string, renut_fsr);
-REXCVAR_DECLARE(std::string, renut_anisotropic_filtering);
 REXCVAR_DECLARE(bool, renut_deko3d_zcull);
 REXCVAR_DECLARE(bool, renut_deko3d_depth_compression);
 #endif
@@ -364,11 +362,7 @@ void DrawFpsHudLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *f
     const int cursor = timeshift::telemetry::g_menu_cursor.load(std::memory_order_relaxed);
     const uint64_t now_ms = static_cast<uint64_t>(timeshift::telemetry::TicksToMs(timeshift::telemetry::NowTicks()));
     const bool just_saved = timeshift::telemetry::g_menu_saved_until_ms.load(std::memory_order_relaxed) > now_ms;
-
-    const std::string &af = REXCVAR_GET(renut_anisotropic_filtering);
-    char af_upper[8] = {};
-    for (size_t i = 0; i < af.size() && i < 7; ++i)
-      af_upper[i] = (af[i] >= 'a' && af[i] <= 'z') ? char(af[i] - 32) : af[i];
+    const bool just_dumped = timeshift::telemetry::g_menu_dump_until_ms.load(std::memory_order_relaxed) > now_ms;
 
     const std::string &fps_cap = REXCVAR_GET(renut_fps_cap);
     char cap_upper[8] = {};
@@ -382,7 +376,7 @@ void DrawFpsHudLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *f
 #if defined(__SWITCH__)
       docked = (appletGetOperationMode() == AppletOperationMode_Console);
 #endif
-      std::snprintf(res_buf, sizeof(res_buf), docked ? "AUTO 720P" : "AUTO 540P");
+      std::snprintf(res_buf, sizeof(res_buf), docked ? "AUTO 540P" : "AUTO 360P");
     } else if (res_cfg == "480p") {
       std::snprintf(res_buf, sizeof(res_buf), "540P");
     } else {
@@ -395,35 +389,38 @@ void DrawFpsHudLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *f
     const uint32_t col_off = PackRGBA(255, 110, 110, 255);
     const uint32_t col_val = PackRGBA(120, 210, 255, 255);
     const uint32_t col_dim = PackRGBA(175, 185, 200, 255);
-    const bool fxaa_on = REXCVAR_GET(renut_fxaa);
+    const bool cap_off = (fps_cap == "Off");
+    const bool low_perf_on = REXCVAR_GET(jc2_low_perf_mode);
     const std::string &fsr_cfg = REXCVAR_GET(renut_fsr);
     char fsr_upper[8] = {};
     for (size_t i = 0; i < fsr_cfg.size() && i < 7; ++i)
       fsr_upper[i] = (fsr_cfg[i] >= 'a' && fsr_cfg[i] <= 'z') ? char(fsr_cfg[i] - 32) : fsr_cfg[i];
     const bool fsr_on = (fsr_cfg != "Off" && !fsr_cfg.empty());
-    const bool cap_off = (fps_cap == "Off");
-
-    const std::string &sh_cfg = REXCVAR_GET(jc2_shadow_mode);
-    const bool sh_skip = REXCVAR_GET(renut_skip_shadows);
-    const char *sh_label = (sh_skip || sh_cfg == "Off") ? "OFF" : (sh_cfg == "Half" ? "HALF" : "FULL");
-    const uint32_t sh_col = (sh_skip || sh_cfg == "Off") ? col_off : (sh_cfg == "Half" ? col_val : col_on);
 
     char gamma_buf[8];
     const int32_t gamma_pct = REXCVAR_GET(jc2_output_gamma_pct);
     std::snprintf(gamma_buf, sizeof(gamma_buf), "%d%%", gamma_pct);
 
+    char lsfg_buf[20];
+    jc2::lsfg::FormatLabel(lsfg_buf, sizeof(lsfg_buf));
+    const jc2::lsfg::Status lsfg_st = jc2::lsfg::GetStatus();
+    const uint32_t lsfg_col =
+        (lsfg_st == jc2::lsfg::kNotInstalled || lsfg_st == jc2::lsfg::kError) ? col_off :
+        (lsfg_st == jc2::lsfg::kCompiling) ? col_val :
+        (jc2::lsfg::IsEnabled() ? col_on : col_off);
+
     const Row rows[11] = {
+        {"LOW PERF MODE", low_perf_on ? "ON" : "OFF", low_perf_on ? col_on : col_off},
+        {"LSFG 2X", lsfg_buf, lsfg_col},
         {"FPS HUD", REXCVAR_GET(renut_fps_overlay) ? "ON" : "OFF", REXCVAR_GET(renut_fps_overlay) ? col_on : col_off},
         {"FPS LOCK", cap_upper[0] ? cap_upper : "30", cap_off ? col_off : col_on},
         {"RESOLUTION", res_buf[0] ? res_buf : "AUTO", col_val},
-        {"FSR 1", fsr_upper[0] ? fsr_upper : "MED", fsr_on ? col_on : col_off},
-        {"FXAA", fxaa_on ? "ON" : "OFF", fxaa_on ? col_on : col_off},
-        {"SHADOWS", sh_label, sh_col},
+        {"FSR 1", fsr_upper[0] ? fsr_upper : "OFF", fsr_on ? col_on : col_off},
         {"GAMMA", gamma_buf, col_val},
-        {"ANISO FILTER", af_upper[0] ? af_upper : "2X", col_val},
         {"ZCULL RST", REXCVAR_GET(renut_deko3d_zcull) ? "ON" : "OFF", REXCVAR_GET(renut_deko3d_zcull) ? col_on : col_off},
         {"DEPTH CMP RST", REXCVAR_GET(renut_deko3d_depth_compression) ? "ON" : "OFF", REXCVAR_GET(renut_deko3d_depth_compression) ? col_on : col_off},
         {"SAVE CONFIG", just_saved ? "SAVED" : "APPLY", just_saved ? col_on : col_val},
+        {"DUMP FRAME", just_dumped ? "DUMPED" : "RUN", just_dumped ? col_on : col_val},
     };
 
     const float row_h = 15.0f * scale;

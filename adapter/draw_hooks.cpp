@@ -120,6 +120,21 @@ REX_EXTERN(sub_82C76C38) {  // DrawVertices
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
     DrawProfScope draw_prof(is_gt);
+    const uint32_t prim = ctx.r4.u32, start = ctx.r5.u32, count = ctx.r6.u32;
+    const bool recording = renut::gpu::IsRecordingCommandBuffer(device);
+    if (recording) {
+      if (!timeshift::renderer::DeviceRegistryRuntime().Contains(device)) {
+        __imp__sub_82C76C38(ctx, base);
+        return;
+      }
+      renut::gpu::FlushRecordedVertices(device);
+      timeshift::renderer::DrawPrimitive(device, prim, start, count);
+      static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
+      if (!skip_orig) {
+        __imp__sub_82C76C38(ctx, base);
+      }
+      return;
+    }
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -130,17 +145,9 @@ REX_EXTERN(sub_82C76C38) {  // DrawVertices
       ctx.r3.u64 = 0x80004005u;
       return;
     }
-    const uint32_t prim = ctx.r4.u32, start = ctx.r5.u32, count = ctx.r6.u32;
-    const bool recording = renut::gpu::IsRecordingCommandBuffer(device);
-    if (recording) {
-      renut::gpu::FlushRecordedVertices(device);
-    } else {
-      timeshift::renderer::FlushPendingDraw(device);
-    }
+    timeshift::renderer::FlushPendingDraw(device);
     timeshift::renderer::DrawPrimitive(device, prim, start, count);
-    if (!recording) {
-      timeshift::renderer::ConsumeImmediatePending(device);
-    }
+    timeshift::renderer::ConsumeImmediatePending(device);
     static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
     if (!skip_orig) {
       __imp__sub_82C76C38(ctx, base);
@@ -161,6 +168,22 @@ REX_EXTERN(sub_82C77028) {  // DrawIndexedVertices
     }
     const bool is_gt = timeshift::telemetry::t_is_game_thread;
     DrawProfScope draw_prof(is_gt);
+    const uint32_t prim = ctx.r4.u32, start_idx = ctx.r6.u32, count = ctx.r7.u32;
+    const int32_t base_vtx = ctx.r5.s32;
+    const bool recording = renut::gpu::IsRecordingCommandBuffer(device);
+    if (recording) {
+      if (!timeshift::renderer::DeviceRegistryRuntime().Contains(device)) {
+        __imp__sub_82C77028(ctx, base);
+        return;
+      }
+      renut::gpu::FlushRecordedVertices(device);
+      timeshift::renderer::DrawIndexed(device, prim, base_vtx, start_idx, count);
+      static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
+      if (!skip_orig) {
+        __imp__sub_82C77028(ctx, base);
+      }
+      return;
+    }
     bool owned = false;
     auto lease = timeshift::renderer::DeviceRegistryRuntime().AcquireIfOwned(device, current_up != nullptr, owned);
     if (!owned) {
@@ -171,18 +194,9 @@ REX_EXTERN(sub_82C77028) {  // DrawIndexedVertices
       ctx.r3.u64 = 0x80004005u;
       return;
     }
-    const uint32_t prim = ctx.r4.u32, start_idx = ctx.r6.u32, count = ctx.r7.u32;
-    const int32_t base_vtx = ctx.r5.s32;
-    const bool recording = renut::gpu::IsRecordingCommandBuffer(device);
-    if (recording) {
-      renut::gpu::FlushRecordedVertices(device);
-    } else {
-      timeshift::renderer::FlushPendingDraw(device);
-    }
+    timeshift::renderer::FlushPendingDraw(device);
     timeshift::renderer::DrawIndexed(device, prim, base_vtx, start_idx, count);
-    if (!recording) {
-      timeshift::renderer::ConsumeImmediatePending(device);
-    }
+    timeshift::renderer::ConsumeImmediatePending(device);
     static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
     if (!skip_orig) {
       __imp__sub_82C77028(ctx, base);
@@ -260,26 +274,27 @@ REX_EXTERN(sub_82C761E8) {  // BeginVertices
     }
     const auto primitive = ctx.r4.u32, count = ctx.r5.u32, stride = ctx.r6.u32;
     if (!is_nested) timeshift::renderer::FlushPendingDraw(device);
-    const bool recording = !is_nested && renut::gpu::IsRecordingCommandBuffer(device);
-    uint64_t saved_p0 = 0, saved_p1 = 0;
-    if (recording) {
+    std::array<uint64_t, 5> saved_p{};
+    bool has_saved_p = false;
+    if (!is_nested) {
       if (const auto* d = renut::gpu::GuestPtr<const renut::gpu::d3d::Device>(device)) {
-        saved_p0 = uint64_t(d->m_Pending[0]);
-        saved_p1 = uint64_t(d->m_Pending[1]);
+        for (size_t i = 0; i < 5; ++i) saved_p[i] = uint64_t(d->m_Pending[i]);
+        has_saved_p = true;
       }
     }
     __imp__sub_82C761E8(ctx, base);
     if (current_up) current_up->succeeded = (ctx.r3.u32 != 0);
-    if (!is_nested && ctx.r3.u32) {
-      if (recording) {
-        if (auto* d = renut::gpu::GuestPtr<renut::gpu::d3d::Device>(device)) {
-          d->m_Pending[0] = uint64_t(d->m_Pending[0]) | saved_p0;
-          d->m_Pending[1] = uint64_t(d->m_Pending[1]) | saved_p1;
+    if (!is_nested) {
+      sa2::renut::MarkAll();
+      if (ctx.r3.u32) {
+        if (has_saved_p) {
+          if (auto* d = renut::gpu::GuestPtr<renut::gpu::d3d::Device>(device)) {
+            for (size_t i = 0; i < 5; ++i) d->m_Pending[i] = uint64_t(d->m_Pending[i]) | saved_p[i];
+          }
         }
+        timeshift::renderer::BeginVerticesCompleted(device, primitive, count, stride, ctx.r3.u32);
       }
-      timeshift::renderer::BeginVerticesCompleted(device, primitive, count, stride, ctx.r3.u32);
     }
-    if (!is_nested) sa2::renut::MarkAll();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_82C761E8 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
@@ -316,28 +331,29 @@ REX_EXTERN(sub_82C76680) {  // BeginIndexedVertices
     const int32_t vertex_base = ctx.r5.s32;
     const auto format = ctx.r8.u32, stride = ctx.r9.u32;
     if (!is_nested) timeshift::renderer::FlushPendingDraw(device);
-    const bool recording = !is_nested && renut::gpu::IsRecordingCommandBuffer(device);
-    uint64_t saved_p0 = 0, saved_p1 = 0;
-    if (recording) {
+    std::array<uint64_t, 5> saved_p{};
+    bool has_saved_p = false;
+    if (!is_nested) {
       if (const auto* d = renut::gpu::GuestPtr<const renut::gpu::d3d::Device>(device)) {
-        saved_p0 = uint64_t(d->m_Pending[0]);
-        saved_p1 = uint64_t(d->m_Pending[1]);
+        for (size_t i = 0; i < 5; ++i) saved_p[i] = uint64_t(d->m_Pending[i]);
+        has_saved_p = true;
       }
     }
     __imp__sub_82C76680(ctx, base);
     if (current_up) current_up->succeeded = (ctx.r3.u32 == 0);
-    if (!is_nested && ctx.r3.u32 == 0) {
-      if (recording) {
-        if (auto* d = renut::gpu::GuestPtr<renut::gpu::d3d::Device>(device)) {
-          d->m_Pending[0] = uint64_t(d->m_Pending[0]) | saved_p0;
-          d->m_Pending[1] = uint64_t(d->m_Pending[1]) | saved_p1;
+    if (!is_nested) {
+      sa2::renut::MarkAll();
+      if (ctx.r3.u32 == 0) {
+        if (has_saved_p) {
+          if (auto* d = renut::gpu::GuestPtr<renut::gpu::d3d::Device>(device)) {
+            for (size_t i = 0; i < 5; ++i) d->m_Pending[i] = uint64_t(d->m_Pending[i]) | saved_p[i];
+          }
         }
+        timeshift::renderer::BeginIndexedCompleted(
+            device, primitive, vertex_base, vertices, count, format, stride,
+            Word(base, out_vertices), Word(base, out_indices));
       }
-      timeshift::renderer::BeginIndexedCompleted(
-          device, primitive, vertex_base, vertices, count, format, stride,
-          Word(base, out_vertices), Word(base, out_indices));
     }
-    if (!is_nested) sa2::renut::MarkAll();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_82C76680 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
@@ -441,6 +457,9 @@ constexpr sa2::renut::ChunkBits kJc2BitsScissor =
     sa2::renut::MarkBits(10684u, 4u);
 constexpr sa2::renut::ChunkBits kJc2BitsPixelShader = sa2::renut::MarkBits(12868u, 4u);
 constexpr sa2::renut::ChunkBits kJc2BitsVertexShader = sa2::renut::MarkBits(12872u, 4u);
+constexpr sa2::renut::ChunkBits kJc2BitsRenderTargets =
+    sa2::renut::MarkBits(12616u, 20u) | sa2::renut::MarkBits(0x2820u, 0x1B0u) |
+    sa2::renut::MarkBits(15032u, 16u);
 
 struct SetterProfBatch {
   uint32_t batch = 0;
@@ -574,7 +593,8 @@ REX_EXTERN(sub_821BF328) {
   const uint32_t fence = LoadU32BE(base + device + 10908u);
   if (fence != 0u) {
     const uint32_t old = LoadU32BE(base + device + 12612u);
-    if (old != 0u) {
+    if (old != 0u && LoadU32BE(base + device + 13724u) == 0u &&
+        device == renut::gpu::Video::GuestDevice()) {
       StoreU32BE(base + old + 8u, fence);
     }
     StoreU32BE(base + device + 12612u, ctx.r4.u32);
@@ -593,11 +613,12 @@ JC2_MARK_FIXED_TIMED_HOOK(sub_821C4C80, kJc2BitsVertexShader, vs_cnt, vs_ticks) 
 JC2_MARK_FIXED_HOOK(sub_821BF730, kJc2BitsViewport, vp_cnt)                      // SetViewport
 JC2_MARK_FIXED_HOOK(sub_821BFA38, kJc2BitsScissor, sc_cnt)                       // SetScissorRect
 
-JC2_MARK_ALL_HOOK(sub_821C00F0)  // SetRenderTargets
-JC2_MARK_ALL_HOOK(sub_821BFAC8)  // SetRenderTarget
-JC2_MARK_ALL_HOOK(sub_821BFE18)  // SetDepthStencilSurface
-JC2_MARK_ALL_HOOK(sub_821BDB10)  // SetRenderTarget helper
-JC2_MARK_ALL_HOOK(sub_821BD570)  // SetDepthStencil helper
+JC2_MARK_ALL_HOOK(sub_821BA040)  // UnsetAll
+JC2_MARK_FIXED_HOOK(sub_821C00F0, kJc2BitsRenderTargets, rt_cnt)  // SetRenderTargets
+JC2_MARK_FIXED_HOOK(sub_821BFAC8, kJc2BitsRenderTargets, rt_cnt)  // SetRenderTarget
+JC2_MARK_FIXED_HOOK(sub_821BFE18, kJc2BitsRenderTargets, rt_cnt)  // SetDepthStencilSurface
+JC2_MARK_FIXED_HOOK(sub_821BDB10, kJc2BitsRenderTargets, rt_cnt)  // SetRenderTarget helper
+JC2_MARK_FIXED_HOOK(sub_821BD570, kJc2BitsRenderTargets, rt_cnt)  // SetDepthStencil helper
 
 // SetStreamSource(device, stream, vb, offset, stride, dirty_mask)
 REX_EXTERN(__imp__sub_821BF208);
@@ -621,7 +642,8 @@ REX_EXTERN(sub_821BF208) {
       StoreU64BE(base + device + 24u, LoadU64BE(base + device + 24u) | dirty_mask);
     }
     const uint32_t old = LoadU32BE(base + device + 12636u + stream * 4u);
-    if (old != 0u) {
+    if (old != 0u && LoadU32BE(base + device + 13724u) == 0u &&
+        device == renut::gpu::Video::GuestDevice()) {
       StoreU32BE(base + old + 8u, fence);
     }
     StoreU32BE(base + device + 12636u + stream * 4u, vb);
@@ -695,7 +717,8 @@ REX_EXTERN(sub_821C2838) {
       base[fetch_off + 3u] &= 0xFCu;
     }
     StoreU32BE(base + slot_off, tex);
-    if (old != 0u) {
+    if (old != 0u && LoadU32BE(base + device + 13724u) == 0u &&
+        device == renut::gpu::Video::GuestDevice()) {
       StoreU32BE(base + old + 8u, fence);
     }
     sa2::renut::Mark(device, kJc2TexMarks[sampler]);
