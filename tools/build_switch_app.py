@@ -45,6 +45,15 @@ DEBUG_INFO = os.environ.get('JC2_DEBUG_INFO', '0') == '1'
 NINJA_BIN = shutil.which('ninja')
 CCACHE_BIN = shutil.which('ccache')
 
+# Top 17 active guest recomp units profiled from p058_prof_jc2.log (excludes pure wait/idle stubs).
+HOT_GUEST_UNITS = {
+    'jc2_recomp.0.cpp', 'jc2_recomp.2.cpp', 'jc2_recomp.24.cpp', 'jc2_recomp.28.cpp',
+    'jc2_recomp.39.cpp', 'jc2_recomp.40.cpp', 'jc2_recomp.71.cpp', 'jc2_recomp.87.cpp',
+    'jc2_recomp.111.cpp', 'jc2_recomp.113.cpp', 'jc2_recomp.140.cpp', 'jc2_recomp.150.cpp',
+    'jc2_recomp.155.cpp', 'jc2_recomp.158.cpp', 'jc2_recomp.164.cpp', 'jc2_recomp.178.cpp',
+    'jc2_recomp.204.cpp',
+}
+
 REQUIRED_JC2_HOOKS = {
     # Lifecycle / ring
     'sub_821BA370', 'sub_821B9DC8', 'sub_821B8F38', 'sub_821B93E0', 'sub_821B9610', 'sub_821B9758',
@@ -273,7 +282,7 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def collect_compile_jobs(smoke_only: bool, app_src: Path):
+def collect_compile_jobs(smoke_only: bool, app_src: Path, pgo: str = 'off', pgo_dir: str = '', guest_pgo: bool = False):
     gen_def = ROOT / 'generated/default'
     gen_pe = ROOT / 'generated/pathengine'
 
@@ -296,8 +305,17 @@ def collect_compile_jobs(smoke_only: bool, app_src: Path):
     ]
 
     guest_flags = [GUEST_OPT, '-fomit-frame-pointer', '-fno-rtti', '-Wno-unused-value']
+    guest_pgo_flags = []
+    if guest_pgo and pgo == 'generate':
+        guest_pgo_flags = ['-fprofile-generate', '-fno-profile-values', '-fprofile-update=single', '-fprofile-info-section=gcov_info']
+    elif guest_pgo and pgo == 'use':
+        guest_pgo_flags = ['-fprofile-use', '-fprofile-correction', '-fno-profile-values', '-fprofile-partial-training', '-Wno-coverage-mismatch']
+    guest_obj_sub = f'default_pgo_{pgo}' if (guest_pgo and pgo != 'off') else 'default'
     for src in sorted(gen_def.glob('jc2_recomp.*.cpp'), key=lambda p: int(p.stem.split('.')[-1])):
-        jobs.append((src, BUILD_OBJ / 'default' / f'{src.stem}.o', [*guest_flags, *def_inc]))
+        if guest_pgo_flags and src.name in HOT_GUEST_UNITS:
+            jobs.append((src, BUILD_OBJ / guest_obj_sub / f'{src.stem}.o', [*guest_flags, *guest_pgo_flags, *def_inc]))
+        else:
+            jobs.append((src, BUILD_OBJ / 'default' / f'{src.stem}.o', [*guest_flags, *def_inc]))
     if (gen_def / 'jc2_vtable_supplement.cpp').exists():
         jobs.append((gen_def / 'jc2_vtable_supplement.cpp', BUILD_OBJ / 'default/jc2_vtable_supplement.o', [*guest_flags, *def_inc]))
 
@@ -313,7 +331,10 @@ def compile_job(common_flags: list[str], src: Path, obj: Path, extra_flags: list
     obj.parent.mkdir(parents=True, exist_ok=True)
     if not force and obj.exists() and obj.stat().st_mtime >= src.stat().st_mtime:
         return True, f'skip:{obj.name}'
-    cmd = ([CCACHE_BIN] if CCACHE_BIN else []) + [*common_flags, *extra_flags, '-c', str(src), '-o', str(obj)]
+    use_ccache = bool(CCACHE_BIN) and not any(
+        f.startswith(('-fprofile-generate', '-fprofile-use=')) for f in extra_flags
+    )
+    cmd = ([CCACHE_BIN] if use_ccache else []) + [*common_flags, *extra_flags, '-c', str(src), '-o', str(obj)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 or not obj.exists():
         return False, f'FAIL {src}:\n{res.stdout}\n{res.stderr}'
@@ -534,6 +555,7 @@ def main():
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--pgo', choices=('off', 'generate', 'use'), default='off')
     ap.add_argument('--pgo-dir', default='')
+    ap.add_argument('--guest-pgo', action='store_true', help='Also apply PGO to the 17 hottest jc2_recomp.*.cpp units')
     args = ap.parse_args()
 
     verify_switch_pch_headers()
@@ -542,9 +564,9 @@ def main():
 
     common_flags = build_common_flags(sdk_dir, renut_up, gen_inc)
     BUILD_APP.mkdir(parents=True, exist_ok=True)
-    jobs = collect_compile_jobs(args.smoke, app_src)
+    jobs = collect_compile_jobs(args.smoke, app_src, pgo=args.pgo, pgo_dir=args.pgo_dir, guest_pgo=args.guest_pgo)
     print(f'JC2 Switch compile: {len(jobs)} units (opt={GUEST_OPT}, workers={MAX_WORKERS}, '
-          f'ccache={bool(CCACHE_BIN)}, pgo={args.pgo}, build={BUILD_ROOT}, smoke={args.smoke})')
+          f'ccache={bool(CCACHE_BIN)}, pgo={args.pgo}, guest_pgo={args.guest_pgo}, build={BUILD_ROOT}, smoke={args.smoke})')
     run_compile(common_flags, jobs, args.force)
     if args.smoke:
         print('Smoke compile PASSED.')
